@@ -165,7 +165,8 @@ async function carregarAgenda() {
 const nomeTema = (id) => itens.get(id)?.nome || "Tema removido";
 const listaTemas = () => `<datalist id="temas">${[...new Set([...todos("tema").map((t) => t.nome), ...AREAS.flatMap((a) => SUGESTOES[a])])].map((t) => `<option value="${esc(t)}">`).join("")}</datalist>`;
 const opAreas = `<option value="">Automática</option>${AREAS.map((a) => `<option>${a}</option>`).join("")}`;
-const botaoHD = (t) => t?.hd ? `<button class="hd" data-acao="copiar" data-v="${esc(t.hd)}" title="Copiar caminho">No HD: ${esc(t.hd)}</button>` : "";
+const botaoHD = (t) => /^https:\/\/\S+$/i.test(t?.hd) ? `<a class="hd" href="${esc(t.hd)}" target="_blank" rel="noopener noreferrer">Abrir material ↗</a>`
+  : t?.hd ? `<button class="hd" data-acao="copiar" data-v="${esc(t.hd)}" title="Copiar caminho">No HD: ${esc(t.hd)}</button>` : "";
 const barra = (rotulo, v, meta, txt) => `<div><div class="linha entre"><span>${rotulo}</span><b>${txt}</b></div><div class="barra"><i style="width:${meta ? Math.min(100, (100 * v) / meta) : 0}%"></i></div></div>`;
 
 function itemTarefa(t, atrasada) {
@@ -248,10 +249,10 @@ function telaRevisoes() {
   const temas = todos("tema").sort((a, b) => (a.revisao || "9").localeCompare(b.revisao || "9"));
   return `<h1>Revisões</h1>
   ${perfil.osler ? `<div class="aviso">As revisões estão por conta do Osler. Para usar a fila daqui, desmarque a opção em Ajustes.</div>` : ""}
-  <section class="card" style="overflow-x:auto">${temas.length ? `<table><thead><tr><th>Tema</th><th>Área</th><th>Último</th><th>Próxima revisão</th><th>Caminho no HD</th></tr></thead><tbody>
+  <section class="card" style="overflow-x:auto">${temas.length ? `<table><thead><tr><th>Tema</th><th>Área</th><th>Último</th><th>Próxima revisão</th><th>Material (link ou caminho no HD)</th></tr></thead><tbody>
   ${temas.map((t) => `<tr><td>${esc(t.nome)}</td><td>${esc(t.area)}</td><td>${t.pct == null ? "–" : t.pct + "%"}</td>
     <td><input type="date" data-acao="data-revisao" data-id="${t.id}" value="${t.revisao}" aria-label="Próxima revisão de ${esc(t.nome)}"></td>
-    <td><input data-acao="hd" data-id="${t.id}" value="${esc(t.hd)}" placeholder="Cardiologia › …" aria-label="Caminho no HD de ${esc(t.nome)}"></td></tr>`).join("")}</tbody></table>`
+    <td><input data-acao="hd" data-id="${t.id}" value="${esc(t.hd)}" placeholder="https://… ou Cardiologia › …" aria-label="Material de ${esc(t.nome)}">${botaoHD(t)}</td></tr>`).join("")}</tbody></table>`
     : `<div class="suave">Os temas aparecem aqui depois do primeiro registro.</div>`}</section>`;
 }
 function telaHistorico() {
@@ -321,7 +322,10 @@ document.addEventListener("change", async (ev) => {
     else if (itens.has("r:" + item.id)) await apagar("r:" + item.id);
     desenhar();
   } else if (acao === "data-revisao") await salvar({ ...item, revisao: el.value });
-  else if (acao === "hd") await salvar({ ...item, hd: el.value.trim() });
+  else if (acao === "hd") {
+    await salvar({ ...item, hd: el.value.trim() });
+    desenhar();
+  }
 });
 document.addEventListener("submit", async (ev) => {
   ev.preventDefault();
