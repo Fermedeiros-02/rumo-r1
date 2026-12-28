@@ -1,0 +1,388 @@
+"use strict";
+const DEMO = !CONFIG.SB_URL;
+const sb = DEMO ? null : supabase.createClient(CONFIG.SB_URL, CONFIG.SB_KEY);
+const AREAS = ["Clínica Médica", "Cirurgia", "Pediatria", "Ginecologia e Obstetrícia", "Medicina Preventiva"];
+const SUGESTOES = {
+  "Clínica Médica": ["Insuficiência cardíaca", "Hipertensão", "Diabetes", "Síndrome coronariana aguda", "Asma", "DPOC", "Pneumonia", "Doença renal crônica", "AVC", "Sepse"],
+  "Cirurgia": ["Trauma: atendimento inicial", "Apendicite", "Hérnias", "Doenças da vesícula e vias biliares", "Hemorragia digestiva", "Abdome agudo"],
+  "Pediatria": ["Aleitamento materno", "Vacinação", "Crescimento e desenvolvimento", "Infecções respiratórias na infância", "Reanimação neonatal", "Diarreia e desidratação"],
+  "Ginecologia e Obstetrícia": ["Pré-natal", "Pré-eclâmpsia", "Sangramentos da gestação", "Assistência ao parto", "Rastreamento do câncer de colo e mama", "Planejamento reprodutivo"],
+  "Medicina Preventiva": ["SUS: princípios e legislação", "Estudos epidemiológicos", "Testes diagnósticos", "Indicadores de saúde", "Vigilância epidemiológica", "Atenção primária"]
+};
+const DIAS = { internato: "Internato", plantao: "Plantão", livre: "Dia livre", fds: "Fim de semana" };
+const PADRAO = {
+  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", horas: "5, 7, 9", metaQuestoes: 100,
+  intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
+  min_internato: 90, min_plantao: 15, min_livre: 180, min_fds: 120,
+  janelaIni: "07:00", janelaFim: "22:00", ical: ""
+};
+
+/* ---------- utilidades ---------- */
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pad = (n) => String(n).padStart(2, "0");
+const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const data = (s) => { const [a, m, d] = s.split("-").map(Number); return new Date(a, m - 1, d, 12); };
+const soma = (s, n) => { const d = data(s); d.setDate(d.getDate() + n); return iso(d); };
+const diff = (a, b) => Math.round((data(b) - data(a)) / 864e5);
+const br = (s) => s ? s.split("-").reverse().join("/") : "";
+const hoje = () => iso(new Date());
+const segunda = (s) => soma(s, -((data(s).getDay() + 6) % 7));
+const horasTxt = (min) => { const h = Math.floor(min / 60), m = Math.round(min % 60); return h ? `${h}h${m ? pad(m) : ""}` : `${m} min`; };
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+/* ---------- dados ---------- */
+let perfil = { ...PADRAO }, itens = new Map(), tela = "hoje", eventos = null, erroAgenda = "", icalCarregado = null;
+const todos = (tipo) => [...itens.values()].filter((i) => i.tipo === tipo);
+
+async function carregar() {
+  itens = new Map();
+  if (DEMO) {
+    let salvo = [];
+    try { salvo = JSON.parse(localStorage.getItem("rumo-r1") || "[]"); } catch (e) {}
+    salvo.forEach((i) => itens.set(i.id, i));
+  } else {
+    for (let de = 0; ; de += 1000) {
+      const { data: linhas, error } = await sb.from("itens").select("id,tipo,dados").order("id").range(de, de + 999);
+      if (error) throw error;
+      linhas.forEach((l) => itens.set(l.id, { ...l.dados, id: l.id, tipo: l.tipo }));
+      if (linhas.length < 1000) break;
+    }
+  }
+  perfil = { ...PADRAO, ...(itens.get("perfil") || {}) };
+}
+function persistirDemo() { try { localStorage.setItem("rumo-r1", JSON.stringify([...itens.values()])); } catch (e) {} }
+async function salvar(item) {
+  if (DEMO) { itens.set(item.id, item); persistirDemo(); return; }
+  const { id, tipo, ...dados } = item;
+  const { error } = await sb.from("itens").upsert({ id, tipo, dados, atualizado_em: new Date().toISOString() }, { onConflict: "user_id,id" });
+  if (error) { alert("Não consegui salvar. Confira a internet e tente de novo."); throw error; }
+  itens.set(id, item);
+}
+async function apagar(id) {
+  if (!DEMO) {
+    const { error } = await sb.from("itens").delete().eq("id", id);
+    if (error) { alert("Não consegui apagar. Tente de novo."); throw error; }
+  }
+  itens.delete(id);
+  if (DEMO) persistirDemo();
+}
+
+/* ---------- regras ---------- */
+function intervalo(pct) { return Number(pct < 60 ? perfil.intBaixo : pct <= 80 ? perfil.intMedio : perfil.intAlto); }
+function temaPorNome(nome) { const n = nome.trim().toLowerCase(); return todos("tema").find((t) => t.nome.toLowerCase() === n); }
+function areaSugerida(nome) { const n = nome.trim().toLowerCase(); return AREAS.find((a) => SUGESTOES[a].some((t) => t.toLowerCase() === n)) || ""; }
+async function obterTema(nome, area) {
+  const t = temaPorNome(nome);
+  if (t) return t;
+  const novo = { id: uid(), tipo: "tema", nome: nome.trim(), area: area || areaSugerida(nome) || AREAS[0], hd: "", revisao: "", pct: null };
+  await salvar(novo);
+  return novo;
+}
+/* Fase da rampa: só avança se o bloco de 2 semanas anterior teve pelo menos 80% das horas. */
+function metaHoras(ref) {
+  const fases = String(perfil.horas).split(",").map((x) => Number(x.trim())).filter((x) => x > 0);
+  if (!fases.length) return 0;
+  let fase = 0;
+  for (let ini = perfil.inicio; soma(ini, 14) <= ref && fase < fases.length - 1; ini = soma(ini, 14)) {
+    const fim = soma(ini, 14);
+    const min = todos("registro").filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
+    if (min >= 0.8 * fases[fase] * 2 * 60) fase++;
+  }
+  return fases[fase];
+}
+const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
+const tipoDoDia = (d) => itens.get("dia:" + d)?.valor || ([0, 6].includes(data(d).getDay()) ? "fds" : "internato");
+
+async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id = uid() }) {
+  const tema = await obterTema(temaNome, area);
+  await salvar({ id, tipo: "registro", data: dia, tema: tema.id, questoes, acertos, minutos });
+  // Lançamento antigo não desfaz o que um mais novo já decidiu.
+  if (tema.ultimo && dia < tema.ultimo) return;
+  if (questoes > 0) {
+    const pct = Math.round((100 * acertos) / questoes);
+    await salvar({ ...tema, pct, ultimo: dia, revisao: soma(dia, intervalo(pct)) });
+  } else if (!tema.revisao) {
+    await salvar({ ...tema, ultimo: dia, revisao: soma(dia, Number(perfil.intBaixo)) });
+  }
+}
+
+/* ---------- agenda ---------- */
+function eventosDoDia(textos, dia) {
+  const ini = data(dia); ini.setHours(0, 0, 0, 0);
+  const fim = new Date(ini); fim.setDate(fim.getDate() + 1);
+  const saida = [];
+  const incluir = (ev, s, e) => {
+    const a = s.toJSDate(), b = e.toJSDate();
+    if (a >= fim || (b <= ini && !(a >= ini && a.getTime() === b.getTime()))) return;
+    if (String(ev.component.getFirstPropertyValue("status")).toUpperCase() === "CANCELLED") return;
+    const livre = String(ev.component.getFirstPropertyValue("transp")).toUpperCase() === "TRANSPARENT";
+    saida.push({ titulo: ev.summary || "(sem título)", a, b, diaTodo: s.isDate, livre });
+  };
+  for (const texto of textos) {
+    const cal = new ICAL.Component(ICAL.parse(texto));
+    cal.getAllSubcomponents("vtimezone").forEach((z) => ICAL.TimezoneService.register(z));
+    const evs = cal.getAllSubcomponents("vevent").map((c) => new ICAL.Event(c));
+    const excecoes = evs.filter((e) => e.isRecurrenceException());
+    for (const ev of evs) {
+      if (ev.isRecurrenceException()) continue;
+      if (!ev.isRecurring()) { incluir(ev, ev.startDate, ev.endDate); continue; }
+      excecoes.filter((x) => x.uid === ev.uid).forEach((x) => ev.relateException(x));
+      const it = ev.iterator();
+      for (let n = 0, prox; n < 5000 && (prox = it.next()); n++) {
+        const oc = ev.getOccurrenceDetails(prox);
+        // Exceções podem ter sido movidas, então passamos um pouco do dia antes de parar.
+        if (prox.toJSDate() > new Date(fim.getTime() + 31 * 864e5)) break;
+        incluir(oc.item, oc.startDate, oc.endDate);
+      }
+    }
+  }
+  return saida.sort((x, y) => x.a - y.a);
+}
+function minutosLivres(evs, dia) {
+  const hora = (h) => { const d = data(dia); const [a, b] = h.split(":").map(Number); d.setHours(a, b, 0, 0); return d.getTime(); };
+  let cursor = hora(perfil.janelaIni), livre = 0;
+  const fim = hora(perfil.janelaFim);
+  for (const e of evs.filter((e) => !e.diaTodo && !e.livre)) {
+    const a = Math.min(e.a.getTime(), fim);
+    if (a - cursor >= 30 * 6e4) livre += a - cursor;
+    cursor = Math.max(cursor, e.b.getTime());
+  }
+  if (fim - cursor >= 30 * 6e4) livre += fim - cursor;
+  return livre / 6e4;
+}
+async function carregarAgenda() {
+  if (DEMO || !perfil.ical || icalCarregado === perfil.ical) return;
+  icalCarregado = perfil.ical;
+  eventos = null; erroAgenda = "";
+  const { data: textos, error } = await sb.functions.invoke("agenda");
+  if (error || !Array.isArray(textos)) erroAgenda = "Não consegui ler a agenda. Confira o endereço em Ajustes.";
+  else eventos = textos;
+  if (tela === "hoje") desenhar();
+}
+
+/* ---------- telas ---------- */
+const nomeTema = (id) => itens.get(id)?.nome || "Tema removido";
+const listaTemas = () => `<datalist id="temas">${[...new Set([...todos("tema").map((t) => t.nome), ...AREAS.flatMap((a) => SUGESTOES[a])])].map((t) => `<option value="${esc(t)}">`).join("")}</datalist>`;
+const opAreas = `<option value="">Automática</option>${AREAS.map((a) => `<option>${a}</option>`).join("")}`;
+const botaoHD = (t) => t?.hd ? `<button class="hd" data-acao="copiar" data-v="${esc(t.hd)}" title="Copiar caminho">No HD: ${esc(t.hd)}</button>` : "";
+const barra = (rotulo, v, meta, txt) => `<div><div class="linha entre"><span>${rotulo}</span><b>${txt}</b></div><div class="barra"><i style="width:${meta ? Math.min(100, (100 * v) / meta) : 0}%"></i></div></div>`;
+
+function itemTarefa(t, atrasada) {
+  const tema = itens.get(t.tema);
+  return `<div class="linha item">
+    <input type="checkbox" data-acao="feito" data-id="${t.id}" ${t.feito ? "checked" : ""} aria-label="Concluir ${esc(nomeTema(t.tema))}">
+    <div style="flex:1 1 200px"><b>${t.modo === "questoes" ? "Questões: " : ""}${esc(nomeTema(t.tema))}</b>
+      <div class="suave">${esc(tema?.area)} · ${t.minutos} min${atrasada ? ` · era para ${br(t.data)}` : ""}</div></div>
+    ${botaoHD(tema)}
+    ${atrasada ? `<button class="b" data-acao="mover" data-id="${t.id}">Mover para hoje</button>` : `<button class="b" data-acao="lancar" data-id="${t.id}">Lançar resultado</button>`}
+    <button class="b x" data-acao="apagar" data-id="${t.id}" aria-label="Excluir">✕</button></div>`;
+}
+function itemRevisao(t) {
+  return `<div class="linha item">
+    <div style="flex:1 1 200px"><b>Revisão: ${esc(t.nome)}</b><div class="suave">${esc(t.area)} · marcada para ${br(t.revisao)}</div></div>
+    ${botaoHD(t)}${t.pct == null ? "" : `<span class="tag">último: ${t.pct}%</span>`}
+    <button class="b" data-acao="revisar" data-v="${esc(t.nome)}">Lançar resultado</button></div>`;
+}
+
+function telaHoje() {
+  const d = hoje(), tipo = tipoDoDia(d);
+  const doDia = todos("tarefa").filter((t) => t.data === d);
+  const atrasadas = todos("tarefa").filter((t) => t.data < d && !t.feito).sort((a, b) => a.data.localeCompare(b.data));
+  const rev = revisoesVencidas(d);
+  const plantao = tipo === "plantao";
+  const evs = eventos ? eventosDoDia(eventos, d) : null;
+  const orcamento = Number(perfil["min_" + tipo]);
+  const planejado = doDia.reduce((s, t) => s + t.minutos, 0) + rev.length * 15;
+  const ini = segunda(d), regs = todos("registro").filter((r) => r.data >= ini && r.data <= soma(ini, 6));
+  const min = regs.reduce((s, r) => s + r.minutos, 0), q = regs.reduce((s, r) => s + r.questoes, 0), mh = metaHoras(d);
+  const faltam = perfil.dataProva ? diff(d, perfil.dataProva) : null;
+  const semana = data(d) >= data(perfil.inicio) ? `semana ${Math.floor(diff(perfil.inicio, d) / 7) + 1}` : `estudos começam em ${br(perfil.inicio)}`;
+  const agenda = !perfil.ical ? `<div class="suave">Cole o endereço da sua agenda em Ajustes.</div>`
+    : DEMO ? `<div class="suave">A leitura da agenda funciona depois que o banco estiver configurado.</div>`
+    : erroAgenda ? `<div class="alerta">${erroAgenda}</div>`
+    : !evs ? `<div class="suave">Lendo a agenda…</div>`
+    : (evs.map((e) => `<div class="linha"><b style="width:70px">${e.diaTodo ? "Dia todo" : `${pad(e.a.getHours())}:${pad(e.a.getMinutes())}`}</b><span style="flex:1">${esc(e.titulo)}</span></div>`).join("") || `<div class="suave">Sem compromissos hoje.</div>`)
+      + `<div style="color:#0F6E63">Livre na agenda entre ${perfil.janelaIni} e ${perfil.janelaFim}: <b>${horasTxt(minutosLivres(evs, d))}</b></div>`;
+  return `
+  <div class="linha entre">
+    <div><h1>Olá${perfil.nome ? ", " + esc(perfil.nome) : ""}</h1><div class="suave">${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })} · ${semana}</div></div>
+    ${faltam != null && faltam >= 0 ? `<div class="card">${esc(perfil.prova)} · faltam <b>${faltam} dias</b></div>` : ""}
+  </div>
+  <div class="linha"><span class="suave">Como é o seu dia?</span>${Object.entries(DIAS).map(([k, v]) => `<button class="b chip ${k === tipo ? "on" : ""}" data-acao="dia" data-v="${k}" aria-pressed="${k === tipo}">${v}</button>`).join("")}</div>
+  <div class="colunas">
+    <div class="col" style="flex:2 1 440px">
+      <section class="card"><div class="linha entre"><h2>Para hoje</h2><span class="suave">${horasTxt(planejado)} previstos · tempo do dia: ${horasTxt(orcamento)}</span></div>
+        ${plantao ? `<div class="aviso">Dia de plantão. O mínimo é ${rev.length ? "1 revisão (15 min)" : "descansar ou fazer 1 bloco curto"}; o resto pode esperar.</div>` : planejado > orcamento ? `<div class="alerta">Há mais coisa do que cabe no dia. Comece pelas revisões.</div>` : ""}
+        ${(plantao ? rev.slice(0, 1) : rev).map(itemRevisao).join("")}
+        ${doDia.map((t) => itemTarefa(t)).join("")}
+        ${!rev.length && !doDia.length ? `<div class="suave item">Nada marcado. Adicione o que pretende estudar abaixo.</div>` : ""}
+        <form id="f-tarefa" class="linha item">
+          <label class="c" style="flex:3 1 200px">Tema<input name="tema" list="temas" required></label>
+          <label class="c">Tipo<select name="modo"><option value="aula">Aula / leitura</option><option value="questoes">Questões</option></select></label>
+          <label class="c">Minutos<input name="minutos" type="number" min="5" value="30" required></label>
+          <label class="c">Dia<input name="data" type="date" value="${d}" required></label>
+          <button class="b" style="align-self:flex-end">Adicionar</button></form>
+      </section>
+      ${atrasadas.length ? `<section class="card"><h2>Atrasadas (${atrasadas.length})</h2>${atrasadas.map((t) => itemTarefa(t, true)).join("")}</section>` : ""}
+      <section class="card" id="registro"><h2>Registro rápido</h2>
+        <form id="f-registro" class="linha">
+          <label class="c" style="flex:3 1 200px">Tema<input name="tema" list="temas" required></label>
+          <label class="c">Área<select name="area">${opAreas}</select></label>
+          <label class="c">Questões<input name="questoes" type="number" min="0" value="0" required></label>
+          <label class="c">Acertos<input name="acertos" type="number" min="0" value="0" required></label>
+          <label class="c">Minutos<input name="minutos" type="number" min="0" value="30" required></label>
+          <label class="c">Dia<input name="dia" type="date" value="${d}" max="${d}" required></label>
+          <button class="b p" style="align-self:flex-end">Salvar</button></form></section>
+    </div>
+    <div class="col" style="flex:1 1 260px">
+      <section class="card"><h2>Sua agenda</h2>${agenda}</section>
+      <section class="card"><h2>Meta da semana</h2>
+        ${barra("Horas", min, mh * 60, `${horasTxt(min)} / ${mh}h`)}
+        ${barra("Questões", q, perfil.metaQuestoes, `${q} / ${esc(perfil.metaQuestoes)}`)}</section>
+    </div>
+  </div>${listaTemas()}`;
+}
+
+function telaRevisoes() {
+  const temas = todos("tema").sort((a, b) => (a.revisao || "9").localeCompare(b.revisao || "9"));
+  return `<h1>Revisões</h1>
+  ${perfil.osler ? `<div class="aviso">As revisões estão por conta do Osler. Para usar a fila daqui, desmarque a opção em Ajustes.</div>` : ""}
+  <section class="card" style="overflow-x:auto">${temas.length ? `<table><thead><tr><th>Tema</th><th>Área</th><th>Último</th><th>Próxima revisão</th><th>Caminho no HD</th></tr></thead><tbody>
+  ${temas.map((t) => `<tr><td>${esc(t.nome)}</td><td>${esc(t.area)}</td><td>${t.pct == null ? "–" : t.pct + "%"}</td>
+    <td><input type="date" data-acao="data-revisao" data-id="${t.id}" value="${t.revisao}" aria-label="Próxima revisão de ${esc(t.nome)}"></td>
+    <td><input data-acao="hd" data-id="${t.id}" value="${esc(t.hd)}" placeholder="Cardiologia › …" aria-label="Caminho no HD de ${esc(t.nome)}"></td></tr>`).join("")}</tbody></table>`
+    : `<div class="suave">Os temas aparecem aqui depois do primeiro registro.</div>`}</section>`;
+}
+function telaHistorico() {
+  const regs = todos("registro").sort((a, b) => b.data.localeCompare(a.data)).slice(0, 100);
+  return `<h1>Registros</h1><section class="card" style="overflow-x:auto">${regs.length ? `<table><thead><tr><th>Dia</th><th>Tema</th><th>Questões</th><th>Acertos</th><th>Tempo</th><th></th></tr></thead><tbody>
+  ${regs.map((r) => `<tr><td>${br(r.data)}</td><td>${esc(nomeTema(r.tema))}</td><td>${r.questoes}</td><td>${r.questoes ? Math.round((100 * r.acertos) / r.questoes) + "%" : "–"}</td><td>${horasTxt(r.minutos)}</td>
+  <td><button class="b x" data-acao="apagar-registro" data-id="${r.id}" aria-label="Excluir registro">✕</button></td></tr>`).join("")}</tbody></table>` : `<div class="suave">Nenhum registro ainda.</div>`}</section>`;
+}
+function telaAjustes() {
+  const c = (k, rotulo, tipo = "text", extra = "") => `<label class="c">${rotulo}<input name="${k}" type="${tipo}" value="${esc(perfil[k])}" ${extra}></label>`;
+  const n = (k, rotulo) => c(k, rotulo, "number", 'min="1" required');
+  return `<h1>Ajustes</h1><form id="f-ajustes" class="col">
+  <section class="card"><h2>Você e a prova</h2><div class="linha">${c("nome", "Nome")}${c("prova", "Prova")}${c("dataProva", "Data da prova", "date")}</div></section>
+  <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("horas", "Horas por semana, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div>
+    <div class="linha">${n("min_internato", "Minutos: internato")}${n("min_plantao", "Minutos: plantão")}${n("min_livre", "Minutos: dia livre")}${n("min_fds", "Minutos: fim de semana")}</div></section>
+  <section class="card"><h2>Revisões</h2><div class="linha">${n("intBaixo", "Abaixo de 60%: dias")}${n("intMedio", "De 60 a 80%: dias")}${n("intAlto", "Acima de 80%: dias")}</div>
+    <label class="linha"><input type="checkbox" name="osler" ${perfil.osler ? "checked" : ""}> Minhas revisões são controladas pelo Osler</label></section>
+  <section class="card"><h2>Google Agenda</h2>
+    <label class="c">Endereço secreto em formato iCal (um por linha, até 5)<textarea name="ical">${esc(perfil.ical)}</textarea></label>
+    <div class="suave">No Google Agenda no computador: Configurações → clique na agenda → Integrar agenda → Endereço secreto no formato iCal. Trate como uma senha.</div>
+    <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}</div></section>
+  <div class="linha"><button class="b p">Salvar ajustes</button>${DEMO ? "" : `<button type="button" class="b" data-acao="sair">Sair</button>`}</div></form>`;
+}
+
+function desenhar() {
+  const telas = { hoje: ["Hoje", telaHoje], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], ajustes: ["Ajustes", telaAjustes] };
+  $("#app").innerHTML = `<nav aria-label="Menu"><div class="marca">Rumo à R1</div>
+    ${Object.entries(telas).map(([k, [r]]) => `<button data-tela="${k}" class="${k === tela ? "on" : ""}">${r}</button>`).join("")}
+    ${["Plano", "Temas", "Desempenho", "Provas"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
+    <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${telas[tela][1]()}</main>`;
+}
+
+/* ---------- eventos ---------- */
+document.addEventListener("click", async (ev) => {
+  const nav = ev.target.closest("[data-tela]");
+  if (nav) { tela = nav.dataset.tela; desenhar(); return; }
+  const el = ev.target.closest("button[data-acao]");
+  if (!el) return;
+  const { acao, id, v } = el.dataset, item = itens.get(id);
+  if (acao === "dia") await salvar({ id: "dia:" + hoje(), tipo: "dia", valor: v });
+  else if (acao === "mover") await salvar({ ...item, data: hoje() });
+  else if (acao === "apagar") await apagar(id);
+  else if (acao === "apagar-registro") {
+    if (el.dataset.certeza !== "sim") { el.dataset.certeza = "sim"; el.textContent = "Excluir?"; return; }
+    await apagar(id);
+  }
+  else if (acao === "sair") { await sb.auth.signOut(); location.reload(); return; }
+  else if (acao === "copiar") { try { await navigator.clipboard.writeText(v); el.textContent = "Copiado"; } catch (e) {} return; }
+  else if (acao === "lancar" || acao === "revisar") {
+    const f = $("#f-registro");
+    f.tema.value = acao === "revisar" ? v : nomeTema(item.tema);
+    f.minutos.value = acao === "revisar" ? 15 : item.minutos;
+    f.scrollIntoView({ block: "center" });
+    f.questoes.select();
+    return;
+  }
+  desenhar();
+});
+document.addEventListener("change", async (ev) => {
+  const el = ev.target, { acao, id } = el.dataset || {};
+  if (!acao) return;
+  const item = itens.get(id);
+  if (acao === "feito") {
+    await salvar({ ...item, feito: el.checked });
+    // Concluir pela caixinha também conta o tempo; desmarcar desfaz o registro.
+    if (el.checked) await registrar({ temaNome: nomeTema(item.tema), questoes: 0, acertos: 0, minutos: item.minutos, dia: hoje(), id: "r:" + item.id });
+    else if (itens.has("r:" + item.id)) await apagar("r:" + item.id);
+    desenhar();
+  } else if (acao === "data-revisao") await salvar({ ...item, revisao: el.value });
+  else if (acao === "hd") await salvar({ ...item, hd: el.value.trim() });
+});
+document.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target, v = Object.fromEntries(new FormData(f));
+  const botao = f.querySelector("button:not([type=button])");
+  if (botao.disabled) return;
+  botao.disabled = true;
+  try {
+    if (f.id === "f-login") {
+      const { error } = await sb.auth.signInWithPassword({ email: v.email.trim(), password: v.senha });
+      if (error) { $("#erro").textContent = "E-mail ou senha incorretos."; return; }
+      await iniciar(); return;
+    }
+    if (f.id === "f-tarefa") {
+      if (!v.tema.trim()) return;
+      const tema = await obterTema(v.tema);
+      await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, feito: false });
+    } else if (f.id === "f-registro") {
+      const questoes = Number(v.questoes), acertos = Number(v.acertos), minutos = Number(v.minutos);
+      if (!v.tema.trim()) return;
+      if (acertos > questoes) { alert("Os acertos não podem passar do número de questões."); return; }
+      if (!questoes && !minutos) { alert("Informe as questões ou o tempo."); return; }
+      await registrar({ temaNome: v.tema, area: v.area, questoes, acertos, minutos, dia: v.dia });
+      // Marca como feita a primeira tarefa pendente de hoje com o mesmo tema.
+      const tema = temaPorNome(v.tema);
+      const t = todos("tarefa").find((t) => t.tema === tema.id && t.data === v.dia && !t.feito);
+      if (t) await salvar({ ...t, feito: true });
+    } else if (f.id === "f-ajustes") {
+      await salvar({ ...perfil, ...v, osler: f.osler.checked, ical: v.ical.trim(), id: "perfil", tipo: "perfil" });
+      perfil = { ...PADRAO, ...itens.get("perfil") };
+      icalCarregado = null; eventos = null; erroAgenda = "";
+      tela = "hoje";
+      carregarAgenda();
+    }
+    desenhar();
+  } finally { botao.disabled = false; }
+});
+
+function telaLogin() {
+  $("#app").innerHTML = `<main style="align-items:center;justify-content:center"><form id="f-login" class="card" style="width:min(360px,100%)">
+    <h1>Rumo à R1</h1><label class="c">E-mail<input name="email" type="email" autocomplete="username" required></label>
+    <label class="c">Senha<input name="senha" type="password" autocomplete="current-password" required></label>
+    <button class="b p">Entrar</button><div id="erro" role="alert" style="color:#9B1C1C"></div></form></main>`;
+}
+async function iniciar() {
+  try {
+    if (!DEMO) {
+      const { data: s } = await sb.auth.getSession();
+      if (!s.session) return telaLogin();
+    }
+    await carregar();
+    desenhar();
+    carregarAgenda().catch(() => { erroAgenda = "Não consegui ler a agenda."; desenhar(); });
+  } catch (e) {
+    console.error(e);
+    $("#app").innerHTML = `<main><div class="alerta">Não consegui carregar os dados. Confira a internet e recarregue a página.</div></main>`;
+  }
+}
+// Ao voltar para o app no dia seguinte, atualiza a tela e a agenda.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && tela === "hoje" && $("nav") && !document.activeElement?.closest("form")) { icalCarregado = null; desenhar(); carregarAgenda(); }
+});
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+iniciar();
