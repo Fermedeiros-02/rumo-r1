@@ -14,7 +14,7 @@ const PADRAO = {
   nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", horas: "5, 7, 9", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
   min_internato: 90, min_plantao: 15, min_livre: 180, min_fds: 120,
-  janelaIni: "07:00", janelaFim: "22:00", ical: ""
+  janelaIni: "07:00", janelaFim: "22:00", preferido: "18:00", ical: ""
 };
 
 /* ---------- utilidades ---------- */
@@ -92,7 +92,9 @@ function metaHoras(ref) {
   return fases[fase];
 }
 const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
-const tipoDoDia = (d) => itens.get("dia:" + d)?.valor || ([0, 6].includes(data(d).getDay()) ? "fds" : "internato");
+// Sem escolha manual, um compromisso com "plantão" no título marca o dia.
+const tipoDoDia = (d) => itens.get("dia:" + d)?.valor
+  || (eventos && eventosDoDia(eventos, d).some((e) => iso(e.a) === d && /plant[aã]o/i.test(e.titulo)) ? "plantao" : [0, 6].includes(data(d).getDay()) ? "fds" : "internato");
 
 async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id = uid() }) {
   const tema = await obterTema(temaNome, area);
@@ -158,7 +160,128 @@ async function carregarAgenda() {
   const { data: textos, error } = await sb.functions.invoke("agenda");
   if (error || !Array.isArray(textos)) erroAgenda = "Não consegui ler a agenda. Confira o endereço em Ajustes.";
   else eventos = textos;
-  if (tela === "hoje") desenhar();
+  if (tela === "hoje" || tela === "plano") desenhar();
+}
+
+/* ---------- sugestões ---------- */
+const pulados = new Set();
+const relogio = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const noDia = (dia, h) => { const d = data(dia); const [a, b] = h.split(":").map(Number); d.setHours(a, b, 0, 0); return d.getTime(); };
+/* Intervalos livres do dia, já na ordem de preferência. Deixa 15 min de folga depois de cada compromisso. */
+function vagas(dia) {
+  const ocupado = (eventos ? eventosDoDia(eventos, dia).filter((e) => !e.diaTodo && !e.livre).map((e) => [e.a.getTime(), e.b.getTime() + 9e5]) : [])
+    .concat(todos("tarefa").filter((t) => t.data === dia && t.hora && !t.feito).map((t) => [noDia(dia, t.hora), noDia(dia, t.hora) + t.minutos * 6e4]))
+    .sort((a, b) => a[0] - b[0]);
+  const fim = noDia(dia, perfil.janelaFim);
+  let cursor = noDia(dia, perfil.janelaIni);
+  if (dia === hoje()) cursor = Math.max(cursor, Math.ceil(Date.now() / 9e5) * 9e5);
+  const livres = [];
+  for (const [a, b] of [...ocupado, [fim, fim]]) {
+    if (Math.min(a, fim) > cursor) livres.push([cursor, Math.min(a, fim)]);
+    cursor = Math.max(cursor, b);
+  }
+  const pref = noDia(dia, perfil.preferido);
+  const depois = livres.filter((v) => v[1] > pref).map((v) => [Math.max(v[0], pref), v[1]]);
+  const antes = livres.filter((v) => v[0] < pref).map((v) => [v[0], Math.min(v[1], pref)]);
+  return [...depois, ...antes];
+}
+/* Revisões vencidas primeiro; depois temas novos ou fracos, puxando a área menos estudada. */
+function sugerir(primeiro, quantos) {
+  const usados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema).toLowerCase()));
+  const porArea = Object.fromEntries(AREAS.map((a) => [a, 0]));
+  todos("registro").forEach((r) => { const a = itens.get(r.tema)?.area; if (a in porArea) porArea[a] += r.minutos; });
+  const usadoSemana = {}, dias = [];
+  const livre = (n) => !usados.has(n.toLowerCase()) && !pulados.has(n);
+  const novoTema = () => {
+    for (const area of [...AREAS].sort((a, b) => porArea[a] - porArea[b])) {
+      const semEstudo = todos("tema").find((t) => t.area === area && !t.ultimo && livre(t.nome));
+      const nome = semEstudo?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && livre(n));
+      if (nome) return { nome, area, motivo: "tema novo" };
+    }
+    const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && livre(t.nome)).sort((a, b) => a.pct - b.pct)[0];
+    return fraco && { nome: fraco.nome, area: fraco.area, motivo: `reforço: ${fraco.pct}% nas questões` };
+  };
+  for (let i = 0; i < quantos; i++) {
+    const d = soma(primeiro, i), tipo = tipoDoDia(d), ini = segunda(d);
+    if (!(ini in usadoSemana)) {
+      const na = (x) => x.data >= ini && x.data <= soma(ini, 6);
+      usadoSemana[ini] = todos("registro").filter(na).reduce((s, r) => s + r.minutos, 0)
+        + todos("tarefa").filter((t) => na(t) && !t.feito).reduce((s, t) => s + t.minutos, 0);
+    }
+    let doDia = Number(perfil["min_" + tipo])
+      - todos("tarefa").filter((t) => t.data === d && !t.feito).reduce((s, t) => s + t.minutos, 0)
+      - todos("registro").filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
+    let semana = metaHoras(d > hoje() ? d : hoje()) * 60 - usadoSemana[ini];
+    const janelas = vagas(d), blocos = [];
+    const encaixar = (min) => {
+      if (!eventos) return "";
+      const v = janelas.find((v) => v[1] - v[0] >= min * 6e4);
+      if (!v) return null;
+      const hora = relogio(v[0]); v[0] += min * 6e4; return hora;
+    };
+    const por = (b) => {
+      const hora = encaixar(b.minutos);
+      if (hora === null) return false;
+      blocos.push({ ...b, data: d, hora });
+      usados.add(b.nome.toLowerCase());
+      doDia -= b.minutos; semana -= b.minutos; usadoSemana[ini] += b.minutos;
+      return true;
+    };
+    // Revisões entram mesmo com a meta da semana já batida.
+    for (const t of revisoesVencidas(d)) {
+      if (doDia < 15 || (tipo === "plantao" && blocos.length)) break;
+      if (livre(t.nome)) por({ nome: t.nome, area: t.area, minutos: 15, modo: "questoes", motivo: "revisão vencida" });
+    }
+    for (let n = 0; tipo !== "plantao" && n < 3; n++) {
+      const minutos = Math.floor(Math.min(45, doDia, semana) / 15) * 15;
+      if (minutos < 30) break;
+      const t = novoTema();
+      if (!t || !por({ ...t, minutos, modo: "aula" })) break;
+      porArea[t.area] += minutos;
+    }
+    blocos.sort((a, b) => a.hora.localeCompare(b.hora));
+    dias.push({ data: d, tipo, blocos });
+  }
+  return dias;
+}
+const primeiroDia = () => hoje() > perfil.inicio ? hoje() : perfil.inicio;
+let propostas = [];
+function linhaSugestao(b) {
+  const i = propostas.push(b) - 1;
+  return `<div class="linha item">
+    <b style="width:52px">${b.hora || "–"}</b>
+    <div style="flex:1 1 200px"><b>${esc(b.nome)}</b><div class="suave">${esc(b.area)} · ${b.minutos} min · ${b.motivo}</div></div>
+    <button class="b" data-acao="aceitar" data-i="${i}">Aceitar</button>
+    <button class="b x" data-acao="trocar" data-i="${i}">Trocar</button></div>`;
+}
+const avisoAgenda = () => !perfil.ical ? "Sem a agenda conectada, as sugestões saem sem horário. Cole o endereço iCal em Ajustes."
+  : erroAgenda ? erroAgenda : !DEMO && !eventos ? "Lendo a agenda…" : "";
+const linkAgenda = (t) => {
+  if (!t.hora || t.feito) return "";
+  const f = (ms) => { const d = new Date(ms); return `${iso(d).replace(/-/g, "")}T${pad(d.getHours())}${pad(d.getMinutes())}00`; };
+  const a = noDia(t.data, t.hora);
+  const q = new URLSearchParams({ action: "TEMPLATE", text: "Estudo: " + nomeTema(t.tema), dates: `${f(a)}/${f(a + t.minutos * 6e4)}` });
+  return `<a class="hd" href="https://calendar.google.com/calendar/render?${esc(q)}" target="_blank" rel="noopener noreferrer">Pôr na agenda ↗</a>`;
+};
+async function aceitar(b) {
+  const tema = await obterTema(b.nome, b.area);
+  await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: b.modo, minutos: b.minutos, data: b.data, hora: b.hora, feito: false });
+}
+
+function telaPlano() {
+  const dias = sugerir(primeiroDia(), 7);
+  const aviso = avisoAgenda();
+  return `<div class="linha entre"><div><h1>Plano</h1><div class="suave">7 dias a partir de ${br(primeiroDia())}, conforme sua agenda e a meta da semana.</div></div>
+    ${dias.some((d) => d.blocos.length) ? `<button class="b p" data-acao="aceitar-tudo">Aceitar tudo</button>` : ""}</div>
+    ${aviso ? `<div class="aviso">${esc(aviso)}</div>` : ""}
+    ${dias.map(({ data: d, tipo, blocos }) => {
+      const marcadas = todos("tarefa").filter((t) => t.data === d).sort((a, b) => (a.hora || "").localeCompare(b.hora || ""));
+      return `<section class="card"><div class="linha entre"><h2>${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" })}</h2>
+        <select style="width:auto" data-acao="tipo-dia" data-id="${d}" aria-label="Tipo do dia ${br(d)}">${Object.entries(DIAS).map(([k, v]) => `<option value="${k}" ${k === tipo ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+        ${marcadas.map((t) => itemTarefa(t)).join("")}
+        ${blocos.map(linhaSugestao).join("")}
+        ${!marcadas.length && !blocos.length ? `<div class="suave item">Sem sugestão neste dia.</div>` : ""}</section>`;
+    }).join("")}`;
 }
 
 /* ---------- telas ---------- */
@@ -174,8 +297,8 @@ function itemTarefa(t, atrasada) {
   return `<div class="linha item">
     <input type="checkbox" data-acao="feito" data-id="${t.id}" ${t.feito ? "checked" : ""} aria-label="Concluir ${esc(nomeTema(t.tema))}">
     <div style="flex:1 1 200px"><b>${t.modo === "questoes" ? "Questões: " : ""}${esc(nomeTema(t.tema))}</b>
-      <div class="suave">${esc(tema?.area)} · ${t.minutos} min${atrasada ? ` · era para ${br(t.data)}` : ""}</div></div>
-    ${botaoHD(tema)}
+      <div class="suave">${esc(tema?.area)} · ${t.hora ? t.hora + " · " : ""}${t.minutos} min${atrasada ? ` · era para ${br(t.data)}` : ""}</div></div>
+    ${botaoHD(tema)}${atrasada ? "" : linkAgenda(t)}
     ${atrasada ? `<button class="b" data-acao="mover" data-id="${t.id}">Mover para hoje</button>` : `<button class="b" data-acao="lancar" data-id="${t.id}">Lançar resultado</button>`}
     <button class="b x" data-acao="apagar" data-id="${t.id}" aria-label="Excluir">✕</button></div>`;
 }
@@ -194,6 +317,7 @@ function telaHoje() {
   const plantao = tipo === "plantao";
   const evs = eventos ? eventosDoDia(eventos, d) : null;
   const orcamento = Number(perfil["min_" + tipo]);
+  const sug = d >= perfil.inicio ? sugerir(d, 1)[0].blocos : [];
   const planejado = doDia.reduce((s, t) => s + t.minutos, 0) + rev.length * 15;
   const ini = segunda(d), regs = todos("registro").filter((r) => r.data >= ini && r.data <= soma(ini, 6));
   const min = regs.reduce((s, r) => s + r.minutos, 0), q = regs.reduce((s, r) => s + r.questoes, 0), mh = metaHoras(d);
@@ -225,6 +349,7 @@ function telaHoje() {
           <label class="c">Dia<input name="data" type="date" value="${d}" required></label>
           <button class="b" style="align-self:flex-end">Adicionar</button></form>
       </section>
+      ${sug.length ? `<section class="card"><h2>Sugestões para hoje</h2>${sug.map(linhaSugestao).join("")}</section>` : ""}
       ${atrasadas.length ? `<section class="card"><h2>Atrasadas (${atrasadas.length})</h2>${atrasadas.map((t) => itemTarefa(t, true)).join("")}</section>` : ""}
       <section class="card" id="registro"><h2>Registro rápido</h2>
         <form id="f-registro" class="linha">
@@ -273,15 +398,16 @@ function telaAjustes() {
   <section class="card"><h2>Google Agenda</h2>
     <label class="c">Endereço secreto em formato iCal (um por linha, até 5)<textarea name="ical">${esc(perfil.ical)}</textarea></label>
     <div class="suave">No Google Agenda no computador: Configurações → clique na agenda → Integrar agenda → Endereço secreto no formato iCal. Trate como uma senha.</div>
-    <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}</div></section>
+    <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}${c("preferido", "Prefiro estudar a partir de", "time", "required")}</div></section>
   <div class="linha"><button class="b p">Salvar ajustes</button>${DEMO ? "" : `<button type="button" class="b" data-acao="sair">Sair</button>`}</div></form>`;
 }
 
 function desenhar() {
-  const telas = { hoje: ["Hoje", telaHoje], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], ajustes: ["Ajustes", telaAjustes] };
+  propostas = [];
+  const telas = { hoje: ["Hoje", telaHoje], plano: ["Plano", telaPlano], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], ajustes: ["Ajustes", telaAjustes] };
   $("#app").innerHTML = `<nav aria-label="Menu"><div class="marca">Rumo à R1</div>
     ${Object.entries(telas).map(([k, [r]]) => `<button data-tela="${k}" class="${k === tela ? "on" : ""}">${r}</button>`).join("")}
-    ${["Plano", "Temas", "Desempenho", "Provas"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
+    ${["Temas", "Desempenho", "Provas"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
     <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${telas[tela][1]()}</main>`;
 }
 
@@ -293,6 +419,9 @@ document.addEventListener("click", async (ev) => {
   if (!el) return;
   const { acao, id, v } = el.dataset, item = itens.get(id);
   if (acao === "dia") await salvar({ id: "dia:" + hoje(), tipo: "dia", valor: v });
+  else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
+  else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
+  else if (acao === "aceitar-tudo") { el.disabled = true; for (const b of [...propostas]) await aceitar(b); }
   else if (acao === "mover") await salvar({ ...item, data: hoje() });
   else if (acao === "apagar") await apagar(id);
   else if (acao === "apagar-registro") {
@@ -314,6 +443,7 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("change", async (ev) => {
   const el = ev.target, { acao, id } = el.dataset || {};
   if (!acao) return;
+  if (acao === "tipo-dia") { await salvar({ id: "dia:" + id, tipo: "dia", valor: el.value }); desenhar(); return; }
   const item = itens.get(id);
   if (acao === "feito") {
     await salvar({ ...item, feito: el.checked });
