@@ -92,9 +92,15 @@ function metaHoras(ref) {
   return fases[fase];
 }
 const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
-// Sem escolha manual, um compromisso com "plantão" no título marca o dia.
-const tipoDoDia = (d) => itens.get("dia:" + d)?.valor
-  || (eventos && eventosDoDia(eventos, d).some((e) => iso(e.a) === d && /plant[aã]o/i.test(e.titulo)) ? "plantao" : [0, 6].includes(data(d).getDay()) ? "fds" : "internato");
+// O tipo do dia sai da agenda: "plantão" no título; dia útil com menos de 2 h de compromissos conta como livre.
+function tipoDoDia(d) {
+  const evs = eventos ? eventosDoDia(eventos, d) : null;
+  if (evs?.some((e) => iso(e.a) === d && /plant[aã]o/i.test(e.titulo))) return "plantao";
+  if ([0, 6].includes(data(d).getDay())) return "fds";
+  if (!evs) return "internato";
+  const ocupado = evs.filter((e) => !e.diaTodo && !e.livre).reduce((s, e) => s + (e.b - e.a), 0);
+  return ocupado < 2 * 36e5 ? "livre" : "internato";
+}
 
 async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id = uid() }) {
   const tema = await obterTema(temaNome, area);
@@ -277,7 +283,7 @@ function telaPlano() {
     ${dias.map(({ data: d, tipo, blocos }) => {
       const marcadas = todos("tarefa").filter((t) => t.data === d).sort((a, b) => (a.hora || "").localeCompare(b.hora || ""));
       return `<section class="card"><div class="linha entre"><h2>${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" })}</h2>
-        <select style="width:auto" data-acao="tipo-dia" data-id="${d}" aria-label="Tipo do dia ${br(d)}">${Object.entries(DIAS).map(([k, v]) => `<option value="${k}" ${k === tipo ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+        <span class="suave">${DIAS[tipo]}</span></div>
         ${marcadas.map((t) => itemTarefa(t)).join("")}
         ${blocos.map(linhaSugestao).join("")}
         ${!marcadas.length && !blocos.length ? `<div class="suave item">Sem sugestão neste dia.</div>` : ""}</section>`;
@@ -331,10 +337,9 @@ function telaHoje() {
       + `<div style="color:#0F6E63">Livre na agenda entre ${perfil.janelaIni} e ${perfil.janelaFim}: <b>${horasTxt(minutosLivres(evs, d))}</b></div>`;
   return `
   <div class="linha entre">
-    <div><h1>Olá${perfil.nome ? ", " + esc(perfil.nome) : ""}</h1><div class="suave">${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })} · ${semana}</div></div>
+    <div><h1>Olá${perfil.nome ? ", " + esc(perfil.nome) : ""}</h1><div class="suave">${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })} · ${semana} · ${DIAS[tipo].toLowerCase()}</div></div>
     ${faltam != null && faltam >= 0 ? `<div class="card">${esc(perfil.prova)} · faltam <b>${faltam} dias</b></div>` : ""}
   </div>
-  <div class="linha"><span class="suave">Como é o seu dia?</span>${Object.entries(DIAS).map(([k, v]) => `<button class="b chip ${k === tipo ? "on" : ""}" data-acao="dia" data-v="${k}" aria-pressed="${k === tipo}">${v}</button>`).join("")}</div>
   <div class="colunas">
     <div class="col" style="flex:2 1 440px">
       <section class="card"><div class="linha entre"><h2>Para hoje</h2><span class="suave">${horasTxt(planejado)} previstos · tempo do dia: ${horasTxt(orcamento)}</span></div>
@@ -418,8 +423,7 @@ document.addEventListener("click", async (ev) => {
   const el = ev.target.closest("button[data-acao]");
   if (!el) return;
   const { acao, id, v } = el.dataset, item = itens.get(id);
-  if (acao === "dia") await salvar({ id: "dia:" + hoje(), tipo: "dia", valor: v });
-  else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
+  if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
   else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
   else if (acao === "aceitar-tudo") { el.disabled = true; for (const b of [...propostas]) await aceitar(b); }
   else if (acao === "mover") await salvar({ ...item, data: hoje() });
@@ -443,7 +447,6 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("change", async (ev) => {
   const el = ev.target, { acao, id } = el.dataset || {};
   if (!acao) return;
-  if (acao === "tipo-dia") { await salvar({ id: "dia:" + id, tipo: "dia", valor: el.value }); desenhar(); return; }
   const item = itens.get(id);
   if (acao === "feito") {
     await salvar({ ...item, feito: el.checked });
