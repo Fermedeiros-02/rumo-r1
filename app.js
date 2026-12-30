@@ -2,13 +2,6 @@
 const DEMO = !CONFIG.SB_URL;
 const sb = DEMO ? null : supabase.createClient(CONFIG.SB_URL, CONFIG.SB_KEY);
 const AREAS = ["Clínica Médica", "Cirurgia", "Pediatria", "Ginecologia e Obstetrícia", "Medicina Preventiva"];
-const SUGESTOES = {
-  "Clínica Médica": ["Insuficiência cardíaca", "Hipertensão", "Diabetes", "Síndrome coronariana aguda", "Asma", "DPOC", "Pneumonia", "Doença renal crônica", "AVC", "Sepse"],
-  "Cirurgia": ["Trauma: atendimento inicial", "Apendicite", "Hérnias", "Doenças da vesícula e vias biliares", "Hemorragia digestiva", "Abdome agudo"],
-  "Pediatria": ["Aleitamento materno", "Vacinação", "Crescimento e desenvolvimento", "Infecções respiratórias na infância", "Reanimação neonatal", "Diarreia e desidratação"],
-  "Ginecologia e Obstetrícia": ["Pré-natal", "Pré-eclâmpsia", "Sangramentos da gestação", "Assistência ao parto", "Rastreamento do câncer de colo e mama", "Planejamento reprodutivo"],
-  "Medicina Preventiva": ["SUS: princípios e legislação", "Estudos epidemiológicos", "Testes diagnósticos", "Indicadores de saúde", "Vigilância epidemiológica", "Atenção primária"]
-};
 const PADRAO = {
   nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", carga: "60, 90, 120", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
@@ -83,7 +76,7 @@ async function apagar(id) {
 /* ---------- regras ---------- */
 function intervalo(pct) { return Number(pct < 60 ? perfil.intBaixo : pct <= 80 ? perfil.intMedio : perfil.intAlto); }
 function temaPorNome(nome) { const n = nome.trim().toLowerCase(); return todos("tema").find((t) => t.nome.toLowerCase() === n); }
-function areaSugerida(nome) { const n = nome.trim().toLowerCase(); return AREAS.find((a) => SUGESTOES[a].some((t) => t.toLowerCase() === n)) || ""; }
+function areaSugerida(nome) { const n = nome.trim().toLowerCase(); return AREAS.find((a) => TEMAS[a].flat().some((t) => t.toLowerCase() === n)) || ""; }
 async function obterTema(nome, area) {
   const t = temaPorNome(nome);
   if (t) return t;
@@ -210,18 +203,18 @@ function sugerir(primeiro, quantos) {
   todos("registro").forEach((r) => { const a = itens.get(r.tema)?.area; if (a in porArea) porArea[a] += r.minutos; });
   todos("tarefa").filter((t) => !t.feito).forEach((t) => { const a = itens.get(t.tema)?.area; if (a in porArea) porArea[a] += t.minutos; });
   // A área mais fraca nos simulados conta metade do tempo estudado, então aparece mais vezes.
-  const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]);
+  const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]) / PESO_AREA[a];
   const revisados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema)));
   const cota = (m) => Number(perfil["et_" + m]), inteiro = (min) => Math.floor(min / BLOCO) * BLOCO;
   const proximo = (max) => {
     for (const [nome, e] of etapas) {
-      if (!e.aula || pulados.has(nome)) continue;
+      if (!e.aula || pulados.has(nome) || temaPorNome(nome)?.fora) continue;
       const modo = Object.keys(MODOS).find((m) => cota(m) - e[m] >= BLOCO);
       if (modo) return { nome, area: e.area, modo, minutos: Math.min(max, inteiro(cota(modo) - e[modo])), motivo: "continuação do tema" };
     }
     const novo = (n) => !etapas.has(n) && !pulados.has(n);
     for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
-      const nome = todos("tema").find((t) => t.area === area && !t.ultimo && novo(t.nome))?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && novo(n));
+      const nome = temasDaArea(area).find((t) => !t.fora && !t.item?.ultimo && novo(t.nome))?.nome;
       if (nome) return { nome, area, modo: "aula", minutos: Math.min(max, inteiro(cota("aula"))), motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
     }
     const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && !revisados.has(t.nome) && !pulados.has(t.nome)).sort((a, b) => a.pct - b.pct)[0];
@@ -316,7 +309,7 @@ function telaPlano() {
 
 /* ---------- telas ---------- */
 const nomeTema = (id) => itens.get(id)?.nome || "Tema removido";
-const listaTemas = () => `<datalist id="temas">${[...new Set([...todos("tema").map((t) => t.nome), ...AREAS.flatMap((a) => SUGESTOES[a])])].map((t) => `<option value="${esc(t)}">`).join("")}</datalist>`;
+const listaTemas = () => `<datalist id="temas">${[...new Set([...todos("tema").map((t) => t.nome), ...AREAS.flatMap((a) => TEMAS[a].flat())])].map((t) => `<option value="${esc(t)}">`).join("")}</datalist>`;
 const opAreas = `<option value="">Automática</option>${AREAS.map((a) => `<option>${a}</option>`).join("")}`;
 const botaoHD = (t) => /^https:\/\/\S+$/i.test(t?.hd) ? `<a class="hd" href="${esc(t.hd)}" target="_blank" rel="noopener noreferrer">Abrir material ↗</a>`
   : t?.hd ? `<button class="hd" data-acao="copiar" data-v="${esc(t.hd)}" title="Copiar caminho">No HD: ${esc(t.hd)}</button>` : "";
@@ -406,7 +399,7 @@ function telaHoje() {
 }
 
 function telaRevisoes() {
-  const temas = todos("tema").sort((a, b) => (a.revisao || "9").localeCompare(b.revisao || "9"));
+  const temas = todos("tema").filter((t) => t.ultimo || t.revisao || t.hd || (!t.prio && t.fora === undefined)).sort((a, b) => (a.revisao || "9").localeCompare(b.revisao || "9"));
   return `<h1>Revisões</h1>
   ${perfil.osler ? `<div class="aviso">As revisões estão por conta do Osler. Para usar a fila daqui, desmarque a opção em Ajustes.</div>` : ""}
   <section class="card" style="overflow-x:auto">${temas.length ? `<table><thead><tr><th>Tema</th><th>Área</th><th>Último</th><th>Próxima revisão</th><th>Material (link ou caminho no HD)</th></tr></thead><tbody>
@@ -442,10 +435,10 @@ function telaAjustes() {
 
 function desenhar() {
   propostas = [];
-  const telas = { hoje: ["Hoje", telaHoje], plano: ["Plano", telaPlano], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], provas: ["Provas", telaProvas], ajustes: ["Ajustes", telaAjustes] };
+  const telas = { hoje: ["Hoje", telaHoje], plano: ["Plano", telaPlano], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], temas: ["Temas", telaTemas], provas: ["Provas", telaProvas], ajustes: ["Ajustes", telaAjustes] };
   $("#app").innerHTML = `<nav aria-label="Menu"><div class="marca">Rumo à R1</div>
     ${Object.entries(telas).map(([k, [r]]) => `<button data-tela="${k}" class="${k === tela ? "on" : ""}">${r}</button>`).join("")}
-    ${["Temas", "Desempenho"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
+    ${["Desempenho"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
     <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${alertaGoogle()}${telas[tela][1]()}</main>`;
 }
 
@@ -488,6 +481,7 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("change", async (ev) => {
   const el = ev.target, { acao, id } = el.dataset || {};
   if (!acao) return;
+  if (acao.startsWith("t-")) { await mudarTema(el); return; }
   if (acao === "p-modalidade") { await salvar({ ...metas().find((m) => m.id === id), modalidade: el.value }); desenhar(); return; }
   const item = itens.get(id);
   if (acao === "feito") {
@@ -514,7 +508,11 @@ document.addEventListener("submit", async (ev) => {
       if (error) { $("#erro").textContent = "E-mail ou senha incorretos."; return; }
       await iniciar(); return;
     }
-    if (f.id.startsWith("p-")) { if (await enviarProvas(f, v) === false) return; }
+    if (f.id === "t-novo") {
+      if (!v.nome.trim()) return;
+      if (AREAS.some((a) => temasDaArea(a).some((t) => t.nome.toLowerCase() === v.nome.trim().toLowerCase()))) { alert("Esse tema já está na lista."); return; }
+      await obterTema(v.nome, v.area); areaAberta = v.area;
+    } else if (f.id.startsWith("p-")) { if (await enviarProvas(f, v) === false) return; }
     else if (f.id === "f-tarefa") {
       if (!v.tema.trim()) return;
       const tema = await obterTema(v.tema);
