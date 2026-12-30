@@ -14,3 +14,13 @@ create policy "cada um ve o seu" on public.itens for all to authenticated
   with check ((select auth.uid()) = user_id);
 revoke all on public.itens from anon;
 grant select, insert, update, delete on public.itens to authenticated;
+
+-- Conexão com o Google: só a Edge Function "google" lê e grava (sem acesso pelo navegador).
+create table if not exists public.google_conexoes (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  refresh_token text,
+  calendario_id text
+);
+alter table public.google_conexoes enable row level security;
+revoke all on public.google_conexoes from anon, authenticated;
+grant select, insert, update, delete on public.google_conexoes to service_role;

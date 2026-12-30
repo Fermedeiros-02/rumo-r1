@@ -51,19 +51,23 @@ async function carregar() {
 }
 function persistirDemo() { try { localStorage.setItem("rumo-r1", JSON.stringify([...itens.values()])); } catch (e) {} }
 async function salvar(item) {
-  if (DEMO) { itens.set(item.id, item); persistirDemo(); return; }
+  const antes = itens.get(item.id);
+  if (DEMO) { itens.set(item.id, item); persistirDemo(); tarefaMudou(antes, item); return; }
   const { id, tipo, ...dados } = item;
   const { error } = await sb.from("itens").upsert({ id, tipo, dados, atualizado_em: new Date().toISOString() }, { onConflict: "user_id,id" });
   if (error) { alert("Não consegui salvar. Confira a internet e tente de novo."); throw error; }
   itens.set(id, item);
+  tarefaMudou(antes, item);
 }
 async function apagar(id) {
   if (!DEMO) {
     const { error } = await sb.from("itens").delete().eq("id", id);
     if (error) { alert("Não consegui apagar. Tente de novo."); throw error; }
   }
+  const antes = itens.get(id);
   itens.delete(id);
   if (DEMO) persistirDemo();
+  if (antes) tarefaMudou(antes, null);
 }
 
 /* ---------- regras ---------- */
@@ -256,7 +260,7 @@ function linhaSugestao(b) {
 const avisoAgenda = () => !perfil.ical ? "Sem a agenda conectada, as sugestões saem sem horário. Cole o endereço iCal em Ajustes."
   : erroAgenda ? erroAgenda : !DEMO && !eventos ? "Lendo a agenda…" : "";
 const linkAgenda = (t) => {
-  if (!t.hora || t.feito) return "";
+  if (!t.hora || t.feito || googleLigado()) return "";
   const f = (ms) => { const d = new Date(ms); return `${iso(d).replace(/-/g, "")}T${pad(d.getHours())}${pad(d.getMinutes())}00`; };
   const a = noDia(t.data, t.hora);
   const q = new URLSearchParams({ action: "TEMPLATE", text: "Estudo: " + nomeTema(t.tema), dates: `${f(a)}/${f(a + t.minutos * 6e4)}` });
@@ -343,6 +347,7 @@ function telaHoje() {
           <label class="c">Tipo<select name="modo"><option value="aula">Aula / leitura</option><option value="questoes">Questões</option></select></label>
           <label class="c">Minutos<input name="minutos" type="number" min="5" value="30" required></label>
           <label class="c">Dia<input name="data" type="date" value="${d}" required></label>
+          <label class="c">Horário (opcional)<input name="hora" type="time"></label>
           <button class="b" style="align-self:flex-end">Adicionar</button></form>
       </section>
       ${sug.length ? `<section class="card"><h2>Sugestões para hoje</h2>${sug.map(linhaSugestao).join("")}</section>` : ""}
@@ -394,6 +399,7 @@ function telaAjustes() {
     <label class="c">Endereço secreto em formato iCal (um por linha, até 5)<textarea name="ical">${esc(perfil.ical)}</textarea></label>
     <div class="suave">No Google Agenda no computador: Configurações → clique na agenda → Integrar agenda → Endereço secreto no formato iCal. Trate como uma senha.</div>
     <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}${c("preferido", "Prefiro estudar a partir de", "time", "required")}</div></section>
+  ${blocoGoogle()}
   <div class="linha"><button class="b p">Salvar ajustes</button>${DEMO ? "" : `<button type="button" class="b" data-acao="sair">Sair</button>`}</div></form>`;
 }
 
@@ -403,7 +409,7 @@ function desenhar() {
   $("#app").innerHTML = `<nav aria-label="Menu"><div class="marca">Rumo à R1</div>
     ${Object.entries(telas).map(([k, [r]]) => `<button data-tela="${k}" class="${k === tela ? "on" : ""}">${r}</button>`).join("")}
     ${["Temas", "Desempenho"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
-    <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${telas[tela][1]()}</main>`;
+    <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${alertaGoogle()}${telas[tela][1]()}</main>`;
 }
 
 /* ---------- eventos ---------- */
@@ -413,6 +419,7 @@ document.addEventListener("click", async (ev) => {
   const el = ev.target.closest("button[data-acao]");
   if (!el) return;
   const { acao, id, v } = el.dataset, item = itens.get(id);
+  if (acao.startsWith("g-")) { await acaoGoogle(el); return; }
   if (acao.startsWith("p-")) { if (await acaoProvas(el) === false) return; }
   else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
   else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
@@ -468,7 +475,7 @@ document.addEventListener("submit", async (ev) => {
     else if (f.id === "f-tarefa") {
       if (!v.tema.trim()) return;
       const tema = await obterTema(v.tema);
-      await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, feito: false });
+      await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, hora: v.hora, feito: false });
     } else if (f.id === "f-registro") {
       const questoes = Number(v.questoes), acertos = Number(v.acertos), minutos = Number(v.minutos);
       if (!v.tema.trim()) return;
@@ -504,12 +511,14 @@ async function iniciar() {
     }
     await carregar();
     desenhar();
+    sincronizar();
     carregarAgenda().catch(() => { erroAgenda = "Não consegui ler a agenda."; desenhar(); });
   } catch (e) {
     console.error(e);
     $("#app").innerHTML = `<main><div class="alerta">Não consegui carregar os dados. Confira a internet e recarregue a página.</div></main>`;
   }
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden && $("nav")) sincronizar(); });
 // Ao voltar para o app no dia seguinte, atualiza a tela e a agenda.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && tela === "hoje" && $("nav") && !document.activeElement?.closest("form")) { icalCarregado = null; desenhar(); carregarAgenda(); }
