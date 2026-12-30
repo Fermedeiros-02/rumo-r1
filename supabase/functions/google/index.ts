@@ -11,7 +11,7 @@ const cors = {
 const resp = (corpo: unknown, status = 200) =>
   new Response(JSON.stringify(corpo), { status, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
 
-const ID = Deno.env.get("GOOGLE_CLIENT_ID") ?? "", SEGREDO = Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "";
+const ID = "211250246329-uqf77flmi9erljr3nskjt24qe7qffltb.apps.googleusercontent.com", SEGREDO = Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "";
 const pedirToken = (campos: Record<string, string>) =>
   fetch("https://oauth2.googleapis.com/token", { method: "POST", body: new URLSearchParams({ client_id: ID, client_secret: SEGREDO, ...campos }) });
 
