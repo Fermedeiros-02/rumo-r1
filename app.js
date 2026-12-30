@@ -86,7 +86,7 @@ function metaHoras(ref) {
   let fase = 0;
   for (let ini = perfil.inicio; soma(ini, 14) <= ref && fase < fases.length - 1; ini = soma(ini, 14)) {
     const fim = soma(ini, 14);
-    const min = todos("registro").filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
+    const min = estudos().filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
     if (min >= 0.8 * fases[fase] * 2 * 60) fase++;
   }
   return fases[fase];
@@ -196,13 +196,15 @@ function sugerir(primeiro, quantos) {
   const usados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema).toLowerCase()));
   const porArea = Object.fromEntries(AREAS.map((a) => [a, 0]));
   todos("registro").forEach((r) => { const a = itens.get(r.tema)?.area; if (a in porArea) porArea[a] += r.minutos; });
+  // A área mais fraca nos simulados conta metade do tempo estudado, então aparece mais vezes.
+  const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]);
   const usadoSemana = {}, dias = [];
   const livre = (n) => !usados.has(n.toLowerCase()) && !pulados.has(n);
   const novoTema = () => {
-    for (const area of [...AREAS].sort((a, b) => porArea[a] - porArea[b])) {
+    for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
       const semEstudo = todos("tema").find((t) => t.area === area && !t.ultimo && livre(t.nome));
       const nome = semEstudo?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && livre(n));
-      if (nome) return { nome, area, motivo: "tema novo" };
+      if (nome) return { nome, area, motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
     }
     const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && livre(t.nome)).sort((a, b) => a.pct - b.pct)[0];
     return fraco && { nome: fraco.nome, area: fraco.area, motivo: `reforço: ${fraco.pct}% nas questões` };
@@ -211,12 +213,12 @@ function sugerir(primeiro, quantos) {
     const d = soma(primeiro, i), tipo = tipoDoDia(d), ini = segunda(d);
     if (!(ini in usadoSemana)) {
       const na = (x) => x.data >= ini && x.data <= soma(ini, 6);
-      usadoSemana[ini] = todos("registro").filter(na).reduce((s, r) => s + r.minutos, 0)
+      usadoSemana[ini] = estudos().filter(na).reduce((s, r) => s + r.minutos, 0)
         + todos("tarefa").filter((t) => na(t) && !t.feito).reduce((s, t) => s + t.minutos, 0);
     }
     let doDia = Number(perfil["min_" + tipo])
       - todos("tarefa").filter((t) => t.data === d && !t.feito).reduce((s, t) => s + t.minutos, 0)
-      - todos("registro").filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
+      - estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
     let semana = metaHoras(d > hoje() ? d : hoje()) * 60 - usadoSemana[ini];
     const janelas = vagas(d), blocos = [];
     const encaixar = (min) => {
@@ -325,7 +327,7 @@ function telaHoje() {
   const orcamento = Number(perfil["min_" + tipo]);
   const sug = d >= perfil.inicio ? sugerir(d, 1)[0].blocos : [];
   const planejado = doDia.reduce((s, t) => s + t.minutos, 0) + rev.length * 15;
-  const ini = segunda(d), regs = todos("registro").filter((r) => r.data >= ini && r.data <= soma(ini, 6));
+  const ini = segunda(d), regs = estudos().filter((r) => r.data >= ini && r.data <= soma(ini, 6));
   const min = regs.reduce((s, r) => s + r.minutos, 0), q = regs.reduce((s, r) => s + r.questoes, 0), mh = metaHoras(d);
   const faltam = perfil.dataProva ? diff(d, perfil.dataProva) : null;
   const semana = data(d) >= data(perfil.inicio) ? `semana ${Math.floor(diff(perfil.inicio, d) / 7) + 1}` : `estudos começam em ${br(perfil.inicio)}`;
@@ -409,21 +411,22 @@ function telaAjustes() {
 
 function desenhar() {
   propostas = [];
-  const telas = { hoje: ["Hoje", telaHoje], plano: ["Plano", telaPlano], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], ajustes: ["Ajustes", telaAjustes] };
+  const telas = { hoje: ["Hoje", telaHoje], plano: ["Plano", telaPlano], revisoes: ["Revisões", telaRevisoes], historico: ["Registros", telaHistorico], provas: ["Provas", telaProvas], ajustes: ["Ajustes", telaAjustes] };
   $("#app").innerHTML = `<nav aria-label="Menu"><div class="marca">Rumo à R1</div>
     ${Object.entries(telas).map(([k, [r]]) => `<button data-tela="${k}" class="${k === tela ? "on" : ""}">${r}</button>`).join("")}
-    ${["Temas", "Desempenho", "Provas"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
+    ${["Temas", "Desempenho"].map((r) => `<button disabled title="Próximas etapas">${r} · em breve</button>`).join("")}</nav>
     <main>${DEMO ? `<div class="alerta">Modo de demonstração: os dados ficam só neste navegador.</div>` : ""}${telas[tela][1]()}</main>`;
 }
 
 /* ---------- eventos ---------- */
 document.addEventListener("click", async (ev) => {
   const nav = ev.target.closest("[data-tela]");
-  if (nav) { tela = nav.dataset.tela; desenhar(); return; }
+  if (nav) { tela = nav.dataset.tela; editando = ""; desenhar(); return; }
   const el = ev.target.closest("button[data-acao]");
   if (!el) return;
   const { acao, id, v } = el.dataset, item = itens.get(id);
-  if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
+  if (acao.startsWith("p-")) { if (await acaoProvas(el) === false) return; }
+  else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
   else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
   else if (acao === "aceitar-tudo") { el.disabled = true; for (const b of [...propostas]) await aceitar(b); }
   else if (acao === "mover") await salvar({ ...item, data: hoje() });
@@ -447,6 +450,7 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("change", async (ev) => {
   const el = ev.target, { acao, id } = el.dataset || {};
   if (!acao) return;
+  if (acao === "p-modalidade") { await salvar({ ...metas().find((m) => m.id === id), modalidade: el.value }); desenhar(); return; }
   const item = itens.get(id);
   if (acao === "feito") {
     await salvar({ ...item, feito: el.checked });
@@ -472,7 +476,8 @@ document.addEventListener("submit", async (ev) => {
       if (error) { $("#erro").textContent = "E-mail ou senha incorretos."; return; }
       await iniciar(); return;
     }
-    if (f.id === "f-tarefa") {
+    if (f.id.startsWith("p-")) { if (await enviarProvas(f, v) === false) return; }
+    else if (f.id === "f-tarefa") {
       if (!v.tema.trim()) return;
       const tema = await obterTema(v.tema);
       await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, feito: false });
