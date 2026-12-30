@@ -35,7 +35,7 @@ function corpoEvento(t) {
   const q = (ms) => ({ dateTime: `${iso(new Date(ms))}T${relogio(ms)}:00`, timeZone: fuso, date: null });
   const a = t.hora && noDia(t.data, t.hora);
   return {
-    id: idEvento(t), status: "confirmed", summary: `Estudo: ${nomeTema(t.tema)}`,
+    id: idEvento(t), status: "confirmed", summary: `${MODOS[t.modo]}: ${nomeTema(t.tema)}`,
     ...(t.hora ? { start: q(a), end: q(a + t.minutos * 6e4) } : { start: { date: t.data, dateTime: null }, end: { date: soma(t.data, 1), dateTime: null } }),
     extendedProperties: { private: { rumo: "1" } }, reminders: { useDefault: false, overrides: [{ method: "popup", minutes: 10 }] }
   };

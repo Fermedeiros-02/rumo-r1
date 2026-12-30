@@ -10,10 +10,12 @@ const SUGESTOES = {
   "Medicina Preventiva": ["SUS: princípios e legislação", "Estudos epidemiológicos", "Testes diagnósticos", "Indicadores de saúde", "Vigilância epidemiológica", "Atenção primária"]
 };
 const PADRAO = {
-  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", horas: "5, 7, 9", metaQuestoes: 100,
+  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", carga: "30, 45, 60, 75, 90, 105, 120", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
-  janelaIni: "07:00", janelaFim: "22:00", preferido: "18:00", ical: ""
+  janelaIni: "07:00", janelaFim: "22:00", manha: "08:00", tarde: "14:00", noite: "19:00", et_aula: 30, et_resumo: 15, et_questoes: 30, ical: ""
 };
+
+const MODOS = { aula: "Aula", resumo: "Resumo", questoes: "Questões" }; // também é a ordem das etapas de um tema
 
 /* ---------- utilidades ---------- */
 const $ = (s) => document.querySelector(s);
@@ -81,18 +83,18 @@ async function obterTema(nome, area) {
   await salvar(novo);
   return novo;
 }
-/* Fase da rampa: só avança se o bloco de 2 semanas anterior teve pelo menos 80% das horas. */
-function metaHoras(ref) {
-  const fases = String(perfil.horas).split(",").map((x) => Number(x.trim())).filter((x) => x > 0);
-  if (!fases.length) return 0;
-  let fase = 0;
-  for (let ini = perfil.inicio; soma(ini, 14) <= ref && fase < fases.length - 1; ini = soma(ini, 14)) {
-    const fim = soma(ini, 14);
-    const min = estudos().filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
-    if (min >= 0.8 * fases[fase] * 2 * 60) fase++;
+/* Minutos por dia. A carga sobe a cada 2 semanas, se as 2 anteriores tiveram pelo menos 80% do previsto. */
+const fasesCarga = () => String(perfil.carga).split(",").map((x) => Number(x.trim())).filter((x) => x > 0);
+function faseAtual(ref) {
+  const fases = fasesCarga();
+  let fase = 0, ini = perfil.inicio;
+  for (; soma(ini, 14) <= ref; ini = soma(ini, 14)) {
+    const fim = soma(ini, 14), min = estudos().filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
+    if (fase < fases.length - 1 && min >= 0.8 * fases[fase] * 14) fase++;
   }
-  return fases[fase];
+  return { minutos: fases[fase] || 0, proxima: fases[fase + 1], muda: soma(ini, 14) };
 }
+const metaDia = (ref) => faseAtual(ref).minutos;
 const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
 async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id = uid() }) {
   const tema = await obterTema(temaNome, area);
@@ -165,84 +167,96 @@ async function carregarAgenda() {
 const pulados = new Set();
 const relogio = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const noDia = (dia, h) => { const d = data(dia); const [a, b] = h.split(":").map(Number); d.setHours(a, b, 0, 0); return d.getTime(); };
-/* Intervalos livres do dia, já na ordem de preferência. Deixa 15 min de folga depois de cada compromisso. */
-function vagas(dia) {
-  const ocupado = (eventos ? eventosDoDia(eventos, dia).filter((e) => !e.diaTodo && !e.livre).map((e) => [e.a.getTime(), e.b.getTime() + 9e5]) : [])
+const PERIODOS = ["manha", "tarde", "noite"], FIM_PERIODO = { manha: "12:00", tarde: "18:00" };
+const limites = (dia, p) => [noDia(dia, perfil[p]), noDia(dia, FIM_PERIODO[p] || perfil.janelaFim)];
+const compromissos = (dia) => eventos ? eventosDoDia(eventos, dia).filter((e) => !e.diaTodo && !e.livre) : [];
+/* Dia útil sem nenhum compromisso entre o começo da manhã e o fim da tarde. */
+const diaUtil = (dia) => ![0, 6].includes(data(dia).getDay());
+const diaLivre = (dia) => diaUtil(dia) && !compromissos(dia).some((e) => e.a < limites(dia, "tarde")[1] && e.b > limites(dia, "manha")[0]);
+/* Intervalos livres de um período, com 15 min de folga depois de cada compromisso. */
+function vagas(dia, p) {
+  const ocupado = compromissos(dia).map((e) => [e.a.getTime(), e.b.getTime() + 9e5])
     .concat(todos("tarefa").filter((t) => t.data === dia && t.hora && !t.feito).map((t) => [noDia(dia, t.hora), noDia(dia, t.hora) + t.minutos * 6e4]))
     .sort((a, b) => a[0] - b[0]);
-  const fim = noDia(dia, perfil.janelaFim);
-  let cursor = noDia(dia, perfil.janelaIni);
+  let [cursor, fim] = limites(dia, p);
   if (dia === hoje()) cursor = Math.max(cursor, Math.ceil(Date.now() / 9e5) * 9e5);
   const livres = [];
   for (const [a, b] of [...ocupado, [fim, fim]]) {
     if (Math.min(a, fim) > cursor) livres.push([cursor, Math.min(a, fim)]);
     cursor = Math.max(cursor, b);
   }
-  const pref = noDia(dia, perfil.preferido);
-  const depois = livres.filter((v) => v[1] > pref).map((v) => [Math.max(v[0], pref), v[1]]);
-  const antes = livres.filter((v) => v[0] < pref).map((v) => [v[0], Math.min(v[1], pref)]);
-  return [...depois, ...antes];
+  return livres;
 }
-/* Revisões vencidas primeiro; depois temas novos ou fracos, puxando a área menos estudada. */
+/* Quanto de cada etapa o tema já tem, feito ou marcado. */
+function etapasDosTemas() {
+  const prog = new Map();
+  const de = (id) => { if (!prog.has(id)) prog.set(id, { aula: 0, resumo: 0, questoes: 0 }); return prog.get(id); };
+  todos("tarefa").sort((a, b) => a.data.localeCompare(b.data)).forEach((t) => { if (itens.has(t.tema)) de(t.tema)[t.modo] += t.minutos; });
+  return new Map([...prog].map(([id, e]) => [nomeTema(id), { area: itens.get(id).area, ...e }]));
+}
+/* Revisões vencidas primeiro (até metade do dia). Depois, cada tema passa por aula, resumo e questões;
+   tema novo vem da área menos estudada, com prioridade para a mais fraca nos simulados. */
 function sugerir(primeiro, quantos) {
-  const usados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema).toLowerCase()));
+  const etapas = etapasDosTemas(), dias = [];
   const porArea = Object.fromEntries(AREAS.map((a) => [a, 0]));
   todos("registro").forEach((r) => { const a = itens.get(r.tema)?.area; if (a in porArea) porArea[a] += r.minutos; });
+  todos("tarefa").filter((t) => !t.feito).forEach((t) => { const a = itens.get(t.tema)?.area; if (a in porArea) porArea[a] += t.minutos; });
   // A área mais fraca nos simulados conta metade do tempo estudado, então aparece mais vezes.
   const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]);
-  const usadoSemana = {}, dias = [];
-  const livre = (n) => !usados.has(n.toLowerCase()) && !pulados.has(n);
-  const novoTema = () => {
-    for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
-      const semEstudo = todos("tema").find((t) => t.area === area && !t.ultimo && livre(t.nome));
-      const nome = semEstudo?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && livre(n));
-      if (nome) return { nome, area, motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
+  const revisados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema)));
+  const cota = (m) => Number(perfil["et_" + m]);
+  const proximo = (max) => {
+    for (const [nome, e] of etapas) {
+      if (!e.aula || pulados.has(nome)) continue;
+      const modo = Object.keys(MODOS).find((m) => cota(m) - e[m] >= 15);
+      if (modo) return { nome, area: e.area, modo, minutos: Math.min(max, cota(modo) - e[modo]), motivo: "continuação do tema" };
     }
-    const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && livre(t.nome)).sort((a, b) => a.pct - b.pct)[0];
-    return fraco && { nome: fraco.nome, area: fraco.area, motivo: `reforço: ${fraco.pct}% nas questões` };
+    const novo = (n) => !etapas.has(n) && !pulados.has(n);
+    for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
+      const nome = todos("tema").find((t) => t.area === area && !t.ultimo && novo(t.nome))?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && novo(n));
+      if (nome) return { nome, area, modo: "aula", minutos: Math.min(max, cota("aula")), motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
+    }
+    const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && !revisados.has(t.nome) && !pulados.has(t.nome)).sort((a, b) => a.pct - b.pct)[0];
+    if (fraco) revisados.add(fraco.nome);
+    return fraco && { nome: fraco.nome, area: fraco.area, modo: "questoes", minutos: Math.min(max, 30), motivo: `reforço: ${fraco.pct}% nas questões` };
   };
   for (let i = 0; i < quantos; i++) {
-    const d = soma(primeiro, i), ini = segunda(d);
-    if (!(ini in usadoSemana)) {
-      const na = (x) => x.data >= ini && x.data <= soma(ini, 6);
-      usadoSemana[ini] = estudos().filter(na).reduce((s, r) => s + r.minutos, 0)
-        + todos("tarefa").filter((t) => na(t) && !t.feito).reduce((s, t) => s + t.minutos, 0);
-    }
-    let semana = metaHoras(d > hoje() ? d : hoje()) * 60 - usadoSemana[ini];
-    // O que falta da meta é dividido pelos dias da semana que ainda têm espaço na agenda.
-    const jaNoDia = todos("tarefa").filter((t) => t.data === d && !t.feito).reduce((s, t) => s + t.minutos, 0)
-      + estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
-    let diasComEspaco = 0;
-    for (let x = d; x <= soma(ini, 6); x = soma(x, 1)) if (vagas(x).some((v) => v[1] - v[0] >= 30 * 6e4)) diasComEspaco++;
-    let doDia = Math.max(30, Math.ceil((Math.max(0, semana) + jaNoDia) / Math.max(1, diasComEspaco) / 15) * 15) - jaNoDia;
-    const janelas = vagas(d), blocos = [];
-    const encaixar = (min) => {
-      if (!eventos) return "";
-      const v = janelas.find((v) => v[1] - v[0] >= min * 6e4);
-      if (!v) return null;
-      const hora = relogio(v[0]); v[0] += min * 6e4; return hora;
+    const d = soma(primeiro, i), blocos = [], total = metaDia(d);
+    const doDia = todos("tarefa").filter((t) => t.data === d && !t.feito);
+    let falta = total - doDia.reduce((s, t) => s + t.minutos, 0) - estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
+    let paraRevisao = Math.min(falta, Math.ceil(total / 2 / 15) * 15);
+    const preencher = (livres, limite) => {
+      let resta = Math.min(limite, falta);
+      for (const v of livres) {
+        while (resta >= 15) {
+          const cabe = Math.floor(Math.min(resta, (v[1] - v[0]) / 6e4) / 15) * 15;
+          if (cabe < 15) break;
+          const r = paraRevisao >= 15 && revisoesVencidas(d).find((t) => !revisados.has(t.nome) && !pulados.has(t.nome));
+          let b;
+          if (r) { b = { nome: r.nome, area: r.area, modo: "questoes", minutos: 15, motivo: "revisão vencida" }; revisados.add(r.nome); paraRevisao -= 15; }
+          else {
+            b = proximo(cabe);
+            if (!b) return;
+            const e = etapas.get(b.nome) || { area: b.area, aula: 0, resumo: 0, questoes: 0 };
+            e[b.modo] += b.minutos; etapas.set(b.nome, e); porArea[b.area] += b.minutos;
+          }
+          const ant = blocos[blocos.length - 1], hora = eventos ? relogio(v[0]) : "";
+          // Mesmo tema e etapa em seguida vira um bloco só.
+          if (ant && ant.nome === b.nome && ant.modo === b.modo && ant.fim === v[0]) ant.minutos += b.minutos;
+          else blocos.push({ ...b, data: d, hora });
+          v[0] += b.minutos * 6e4; blocos[blocos.length - 1].fim = v[0];
+          resta -= b.minutos; falta -= b.minutos;
+        }
+      }
     };
-    const por = (b) => {
-      const hora = encaixar(b.minutos);
-      if (hora === null) return false;
-      blocos.push({ ...b, data: d, hora });
-      usados.add(b.nome.toLowerCase());
-      doDia -= b.minutos; semana -= b.minutos; usadoSemana[ini] += b.minutos;
-      return true;
-    };
-    // Revisões entram mesmo com a meta da semana já batida.
-    for (const t of revisoesVencidas(d)) {
-      if (doDia < 15) break;
-      if (livre(t.nome)) por({ nome: t.nome, area: t.area, minutos: 15, modo: "questoes", motivo: "revisão vencida" });
-    }
-    for (let n = 0; n < 3; n++) {
-      const minutos = Math.floor(Math.min(45, doDia, semana) / 15) * 15;
-      if (minutos < 30) break;
-      const t = novoTema();
-      if (!t || !por({ ...t, minutos, modo: "aula" })) break;
-      porArea[t.area] += minutos;
-    }
-    blocos.sort((a, b) => a.hora.localeCompare(b.hora));
+    const noPeriodo = (p) => doDia.filter((t) => t.hora && noDia(d, t.hora) >= limites(d, p)[0] && noDia(d, t.hora) < limites(d, p)[1]).reduce((s, t) => s + t.minutos, 0);
+    if (!eventos) preencher([[noDia(d, "00:00"), noDia(d, "23:45")]], falta);
+    else if (diaLivre(d)) {
+      // Dia útil livre: metade de manhã, metade à tarde. O que não couber num período vai para o outro.
+      const metade = Math.ceil(total / 2 / 15) * 15;
+      preencher(vagas(d, "manha"), metade - noPeriodo("manha"));
+      preencher(vagas(d, "tarde"), falta);
+    } else for (const p of diaUtil(d) ? PERIODOS : ["manha", "tarde"]) preencher(vagas(d, p), falta);
     dias.push({ data: d, blocos });
   }
   return dias;
@@ -253,7 +267,7 @@ function linhaSugestao(b) {
   const i = propostas.push(b) - 1;
   return `<div class="linha item">
     <b style="width:52px">${b.hora || "–"}</b>
-    <div style="flex:1 1 200px"><b>${esc(b.nome)}</b><div class="suave">${esc(b.area)} · ${b.minutos} min · ${b.motivo}</div></div>
+    <div style="flex:1 1 200px"><b>${MODOS[b.modo]}: ${esc(b.nome)}</b><div class="suave">${esc(b.area)} · ${b.minutos} min · ${b.motivo}</div></div>
     <button class="b" data-acao="aceitar" data-i="${i}">Aceitar</button>
     <button class="b x" data-acao="trocar" data-i="${i}">Trocar</button></div>`;
 }
@@ -263,19 +277,21 @@ const linkAgenda = (t) => {
   if (!t.hora || t.feito || googleLigado()) return "";
   const f = (ms) => { const d = new Date(ms); return `${iso(d).replace(/-/g, "")}T${pad(d.getHours())}${pad(d.getMinutes())}00`; };
   const a = noDia(t.data, t.hora);
-  const q = new URLSearchParams({ action: "TEMPLATE", text: "Estudo: " + nomeTema(t.tema), dates: `${f(a)}/${f(a + t.minutos * 6e4)}` });
+  const q = new URLSearchParams({ action: "TEMPLATE", text: `${MODOS[t.modo]}: ${nomeTema(t.tema)}`, dates: `${f(a)}/${f(a + t.minutos * 6e4)}` });
   return `<a class="hd" href="https://calendar.google.com/calendar/render?${esc(q)}" target="_blank" rel="noopener noreferrer">Pôr na agenda ↗</a>`;
 };
 async function aceitar(b) {
   const tema = await obterTema(b.nome, b.area);
-  await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: b.modo, minutos: b.minutos, data: b.data, hora: b.hora, feito: false });
+  await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: b.modo, minutos: b.minutos, data: b.data, hora: b.hora, auto: true, feito: false });
 }
 
+/* Sugestões aceitas e ainda não feitas dos 7 dias. As tarefas que a pessoa criou ficam. */
+const refaziveis = () => todos("tarefa").filter((t) => !t.feito && t.data >= primeiroDia() && t.data < soma(primeiroDia(), 7) && (t.auto ?? !!t.hora));
 function telaPlano() {
-  const dias = sugerir(primeiroDia(), 7);
+  const dias = sugerir(primeiroDia(), 7), carga = faseAtual(primeiroDia());
   const aviso = avisoAgenda();
-  return `<div class="linha entre"><div><h1>Plano</h1><div class="suave">7 dias a partir de ${br(primeiroDia())}, conforme sua agenda e a meta da semana.</div></div>
-    ${dias.some((d) => d.blocos.length) ? `<button class="b p" data-acao="aceitar-tudo">Aceitar tudo</button>` : ""}</div>
+  return `<div class="linha entre"><div><h1>Plano</h1><div class="suave">7 dias a partir de ${br(primeiroDia())}, conforme sua agenda. ${carga.minutos} min por dia${carga.proxima ? `; ${carga.proxima} a partir de ${br(carga.muda)}, se você cumprir 80%` : ""}.</div></div>
+    <div class="linha">${refaziveis().length ? `<button class="b" data-acao="refazer">Refazer plano</button>` : ""}${dias.some((d) => d.blocos.length) ? `<button class="b p" data-acao="aceitar-tudo">Aceitar tudo</button>` : ""}</div></div>
     ${aviso ? `<div class="aviso">${esc(aviso)}</div>` : ""}
     ${dias.map(({ data: d, blocos }) => {
       const marcadas = todos("tarefa").filter((t) => t.data === d).sort((a, b) => (a.hora || "").localeCompare(b.hora || ""));
@@ -294,12 +310,18 @@ const botaoHD = (t) => /^https:\/\/\S+$/i.test(t?.hd) ? `<a class="hd" href="${e
   : t?.hd ? `<button class="hd" data-acao="copiar" data-v="${esc(t.hd)}" title="Copiar caminho">No HD: ${esc(t.hd)}</button>` : "";
 const barra = (rotulo, v, meta, txt) => `<div><div class="linha entre"><span>${rotulo}</span><b>${txt}</b></div><div class="barra"><i style="width:${meta ? Math.min(100, (100 * v) / meta) : 0}%"></i></div></div>`;
 
+/* Compromisso marcado por cima de um estudo: a faculdade tem prioridade. */
+function conflito(t) {
+  if (!t.hora || t.feito || t.data < hoje()) return null;
+  const a = noDia(t.data, t.hora), b = a + t.minutos * 6e4;
+  return compromissos(t.data).find((e) => e.a < b && e.b > a);
+}
 function itemTarefa(t, atrasada) {
-  const tema = itens.get(t.tema);
+  const tema = itens.get(t.tema), choque = conflito(t);
   return `<div class="linha item">
     <input type="checkbox" data-acao="feito" data-id="${t.id}" ${t.feito ? "checked" : ""} aria-label="Concluir ${esc(nomeTema(t.tema))}">
-    <div style="flex:1 1 200px"><b>${t.modo === "questoes" ? "Questões: " : ""}${esc(nomeTema(t.tema))}</b>
-      <div class="suave">${esc(tema?.area)} · ${t.hora ? t.hora + " · " : ""}${t.minutos} min${atrasada ? ` · era para ${br(t.data)}` : ""}</div></div>
+    <div style="flex:1 1 200px"><b>${MODOS[t.modo]}: ${esc(nomeTema(t.tema))}</b>
+      <div class="suave">${esc(tema?.area)} · ${t.hora ? t.hora + " · " : ""}${t.minutos} min${atrasada ? ` · era para ${br(t.data)}` : ""}</div>${choque ? `<span class="tag">Conflita com: ${esc(choque.titulo)}</span>` : ""}</div>
     ${botaoHD(tema)}${atrasada ? "" : linkAgenda(t)}
     ${atrasada ? `<button class="b" data-acao="mover" data-id="${t.id}">Mover para hoje</button>` : `<button class="b" data-acao="lancar" data-id="${t.id}">Lançar resultado</button>`}
     <button class="b x" data-acao="apagar" data-id="${t.id}" aria-label="Excluir">✕</button></div>`;
@@ -321,7 +343,7 @@ function telaHoje() {
   const sug = d >= perfil.inicio ? sugerir(d, 1)[0].blocos : [];
   const planejado = doDia.reduce((s, t) => s + t.minutos, 0) + rev.length * 15;
   const ini = segunda(d), regs = estudos().filter((r) => r.data >= ini && r.data <= soma(ini, 6));
-  const min = regs.reduce((s, r) => s + r.minutos, 0), q = regs.reduce((s, r) => s + r.questoes, 0), mh = metaHoras(d);
+  const min = regs.reduce((s, r) => s + r.minutos, 0), q = regs.reduce((s, r) => s + r.questoes, 0), mh = 7 * metaDia(d);
   const faltam = perfil.dataProva ? diff(d, perfil.dataProva) : null;
   const semana = data(d) >= data(perfil.inicio) ? `semana ${Math.floor(diff(perfil.inicio, d) / 7) + 1}` : `estudos começam em ${br(perfil.inicio)}`;
   const agenda = !perfil.ical ? `<div class="suave">Cole o endereço da sua agenda em Ajustes.</div>`
@@ -344,7 +366,7 @@ function telaHoje() {
         ${!rev.length && !doDia.length ? `<div class="suave item">Nada marcado. Adicione o que pretende estudar abaixo.</div>` : ""}
         <form id="f-tarefa" class="linha item">
           <label class="c" style="flex:3 1 200px">Tema<input name="tema" list="temas" required></label>
-          <label class="c">Tipo<select name="modo"><option value="aula">Aula / leitura</option><option value="questoes">Questões</option></select></label>
+          <label class="c">Tipo<select name="modo">${Object.entries(MODOS).map(([k, r]) => `<option value="${k}">${r}</option>`).join("")}</select></label>
           <label class="c">Minutos<input name="minutos" type="number" min="5" value="30" required></label>
           <label class="c">Dia<input name="data" type="date" value="${d}" required></label>
           <label class="c">Horário (opcional)<input name="hora" type="time"></label>
@@ -365,7 +387,7 @@ function telaHoje() {
     <div class="col" style="flex:1 1 260px">
       <section class="card"><h2>Sua agenda</h2>${agenda}</section>
       <section class="card"><h2>Meta da semana</h2>
-        ${barra("Horas", min, mh * 60, `${horasTxt(min)} / ${mh}h`)}
+        ${barra("Tempo", min, mh, `${horasTxt(min)} / ${horasTxt(mh)}`)}
         ${barra("Questões", q, perfil.metaQuestoes, `${q} / ${esc(perfil.metaQuestoes)}`)}</section>
     </div>
   </div>${listaTemas()}`;
@@ -392,13 +414,16 @@ function telaAjustes() {
   const n = (k, rotulo) => c(k, rotulo, "number", 'min="1" required');
   return `<h1>Ajustes</h1><form id="f-ajustes" class="col">
   <section class="card"><h2>Você e a prova</h2><div class="linha">${c("nome", "Nome")}${c("prova", "Prova")}${c("dataProva", "Data da prova", "date")}</div></section>
-  <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("horas", "Horas por semana, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div></section>
+  <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("carga", "Minutos por dia, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div>
+    <div class="linha">${n("et_aula", "Aula: minutos por tema")}${n("et_resumo", "Resumo: minutos por tema")}${n("et_questoes", "Questões: minutos por tema")}</div>
+    <div class="suave">Use múltiplos de 15 nos minutos.</div></section>
   <section class="card"><h2>Revisões</h2><div class="linha">${n("intBaixo", "Abaixo de 60%: dias")}${n("intMedio", "De 60 a 80%: dias")}${n("intAlto", "Acima de 80%: dias")}</div>
     <label class="linha"><input type="checkbox" name="osler" ${perfil.osler ? "checked" : ""}> Minhas revisões são controladas pelo Osler</label></section>
   <section class="card"><h2>Google Agenda</h2>
     <label class="c">Endereço secreto em formato iCal (um por linha, até 5)<textarea name="ical">${esc(perfil.ical)}</textarea></label>
     <div class="suave">No Google Agenda no computador: Configurações → clique na agenda → Integrar agenda → Endereço secreto no formato iCal. Trate como uma senha.</div>
-    <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}${c("preferido", "Prefiro estudar a partir de", "time", "required")}</div></section>
+    <div class="linha">${c("janelaIni", "Contar tempo livre de", "time", "required")}${c("janelaFim", "até", "time", "required")}</div>
+    <div class="linha">${c("manha", "Estudo de manhã a partir de", "time", "required")}${c("tarde", "À tarde a partir de", "time", "required")}${c("noite", "À noite, em dias com aula, a partir de", "time", "required")}</div></section>
   ${blocoGoogle()}
   <div class="linha"><button class="b p">Salvar ajustes</button>${DEMO ? "" : `<button type="button" class="b" data-acao="sair">Sair</button>`}</div></form>`;
 }
@@ -421,6 +446,12 @@ document.addEventListener("click", async (ev) => {
   const { acao, id, v } = el.dataset, item = itens.get(id);
   if (acao.startsWith("g-")) { await acaoGoogle(el); return; }
   if (acao.startsWith("p-")) { if (await acaoProvas(el) === false) return; }
+  else if (acao === "refazer") {
+    const l = refaziveis();
+    if (el.dataset.certeza !== "sim") { el.dataset.certeza = "sim"; el.textContent = `Apagar ${l.length} e sugerir de novo?`; return; }
+    el.disabled = true;
+    for (const t of l) await apagar(t.id);
+  }
   else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
   else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
   else if (acao === "aceitar-tudo") { el.disabled = true; for (const b of [...propostas]) await aceitar(b); }
@@ -475,7 +506,7 @@ document.addEventListener("submit", async (ev) => {
     else if (f.id === "f-tarefa") {
       if (!v.tema.trim()) return;
       const tema = await obterTema(v.tema);
-      await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, hora: v.hora, feito: false });
+      await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: v.modo, minutos: Number(v.minutos), data: v.data, hora: v.hora, auto: false, feito: false });
     } else if (f.id === "f-registro") {
       const questoes = Number(v.questoes), acertos = Number(v.acertos), minutos = Number(v.minutos);
       if (!v.tema.trim()) return;
