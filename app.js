@@ -9,11 +9,9 @@ const SUGESTOES = {
   "Ginecologia e Obstetrícia": ["Pré-natal", "Pré-eclâmpsia", "Sangramentos da gestação", "Assistência ao parto", "Rastreamento do câncer de colo e mama", "Planejamento reprodutivo"],
   "Medicina Preventiva": ["SUS: princípios e legislação", "Estudos epidemiológicos", "Testes diagnósticos", "Indicadores de saúde", "Vigilância epidemiológica", "Atenção primária"]
 };
-const DIAS = { internato: "Internato", plantao: "Plantão", livre: "Dia livre", fds: "Fim de semana" };
 const PADRAO = {
   nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", horas: "5, 7, 9", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
-  min_internato: 90, min_plantao: 15, min_livre: 180, min_fds: 120,
   janelaIni: "07:00", janelaFim: "22:00", preferido: "18:00", ical: ""
 };
 
@@ -92,16 +90,6 @@ function metaHoras(ref) {
   return fases[fase];
 }
 const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
-// O tipo do dia sai da agenda: "plantão" no título; dia útil com menos de 2 h de compromissos conta como livre.
-function tipoDoDia(d) {
-  const evs = eventos ? eventosDoDia(eventos, d) : null;
-  if (evs?.some((e) => iso(e.a) === d && /plant[aã]o/i.test(e.titulo))) return "plantao";
-  if ([0, 6].includes(data(d).getDay())) return "fds";
-  if (!evs) return "internato";
-  const ocupado = evs.filter((e) => !e.diaTodo && !e.livre).reduce((s, e) => s + (e.b - e.a), 0);
-  return ocupado < 2 * 36e5 ? "livre" : "internato";
-}
-
 async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id = uid() }) {
   const tema = await obterTema(temaNome, area);
   await salvar({ id, tipo: "registro", data: dia, tema: tema.id, questoes, acertos, minutos });
@@ -210,16 +198,19 @@ function sugerir(primeiro, quantos) {
     return fraco && { nome: fraco.nome, area: fraco.area, motivo: `reforço: ${fraco.pct}% nas questões` };
   };
   for (let i = 0; i < quantos; i++) {
-    const d = soma(primeiro, i), tipo = tipoDoDia(d), ini = segunda(d);
+    const d = soma(primeiro, i), ini = segunda(d);
     if (!(ini in usadoSemana)) {
       const na = (x) => x.data >= ini && x.data <= soma(ini, 6);
       usadoSemana[ini] = estudos().filter(na).reduce((s, r) => s + r.minutos, 0)
         + todos("tarefa").filter((t) => na(t) && !t.feito).reduce((s, t) => s + t.minutos, 0);
     }
-    let doDia = Number(perfil["min_" + tipo])
-      - todos("tarefa").filter((t) => t.data === d && !t.feito).reduce((s, t) => s + t.minutos, 0)
-      - estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
     let semana = metaHoras(d > hoje() ? d : hoje()) * 60 - usadoSemana[ini];
+    // O que falta da meta é dividido pelos dias da semana que ainda têm espaço na agenda.
+    const jaNoDia = todos("tarefa").filter((t) => t.data === d && !t.feito).reduce((s, t) => s + t.minutos, 0)
+      + estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
+    let diasComEspaco = 0;
+    for (let x = d; x <= soma(ini, 6); x = soma(x, 1)) if (vagas(x).some((v) => v[1] - v[0] >= 30 * 6e4)) diasComEspaco++;
+    let doDia = Math.max(30, Math.ceil((Math.max(0, semana) + jaNoDia) / Math.max(1, diasComEspaco) / 15) * 15) - jaNoDia;
     const janelas = vagas(d), blocos = [];
     const encaixar = (min) => {
       if (!eventos) return "";
@@ -237,10 +228,10 @@ function sugerir(primeiro, quantos) {
     };
     // Revisões entram mesmo com a meta da semana já batida.
     for (const t of revisoesVencidas(d)) {
-      if (doDia < 15 || (tipo === "plantao" && blocos.length)) break;
+      if (doDia < 15) break;
       if (livre(t.nome)) por({ nome: t.nome, area: t.area, minutos: 15, modo: "questoes", motivo: "revisão vencida" });
     }
-    for (let n = 0; tipo !== "plantao" && n < 3; n++) {
+    for (let n = 0; n < 3; n++) {
       const minutos = Math.floor(Math.min(45, doDia, semana) / 15) * 15;
       if (minutos < 30) break;
       const t = novoTema();
@@ -248,7 +239,7 @@ function sugerir(primeiro, quantos) {
       porArea[t.area] += minutos;
     }
     blocos.sort((a, b) => a.hora.localeCompare(b.hora));
-    dias.push({ data: d, tipo, blocos });
+    dias.push({ data: d, blocos });
   }
   return dias;
 }
@@ -282,10 +273,9 @@ function telaPlano() {
   return `<div class="linha entre"><div><h1>Plano</h1><div class="suave">7 dias a partir de ${br(primeiroDia())}, conforme sua agenda e a meta da semana.</div></div>
     ${dias.some((d) => d.blocos.length) ? `<button class="b p" data-acao="aceitar-tudo">Aceitar tudo</button>` : ""}</div>
     ${aviso ? `<div class="aviso">${esc(aviso)}</div>` : ""}
-    ${dias.map(({ data: d, tipo, blocos }) => {
+    ${dias.map(({ data: d, blocos }) => {
       const marcadas = todos("tarefa").filter((t) => t.data === d).sort((a, b) => (a.hora || "").localeCompare(b.hora || ""));
-      return `<section class="card"><div class="linha entre"><h2>${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" })}</h2>
-        <span class="suave">${DIAS[tipo]}</span></div>
+      return `<section class="card"><div class="linha entre"><h2>${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" })}</h2></div>
         ${marcadas.map((t) => itemTarefa(t)).join("")}
         ${blocos.map(linhaSugestao).join("")}
         ${!marcadas.length && !blocos.length ? `<div class="suave item">Sem sugestão neste dia.</div>` : ""}</section>`;
@@ -318,13 +308,12 @@ function itemRevisao(t) {
 }
 
 function telaHoje() {
-  const d = hoje(), tipo = tipoDoDia(d);
+  const d = hoje();
   const doDia = todos("tarefa").filter((t) => t.data === d);
   const atrasadas = todos("tarefa").filter((t) => t.data < d && !t.feito).sort((a, b) => a.data.localeCompare(b.data));
   const rev = revisoesVencidas(d);
-  const plantao = tipo === "plantao";
   const evs = eventos ? eventosDoDia(eventos, d) : null;
-  const orcamento = Number(perfil["min_" + tipo]);
+  const livre = evs ? minutosLivres(evs, d) : null;
   const sug = d >= perfil.inicio ? sugerir(d, 1)[0].blocos : [];
   const planejado = doDia.reduce((s, t) => s + t.minutos, 0) + rev.length * 15;
   const ini = segunda(d), regs = estudos().filter((r) => r.data >= ini && r.data <= soma(ini, 6));
@@ -339,14 +328,14 @@ function telaHoje() {
       + `<div style="color:#0F6E63">Livre na agenda entre ${perfil.janelaIni} e ${perfil.janelaFim}: <b>${horasTxt(minutosLivres(evs, d))}</b></div>`;
   return `
   <div class="linha entre">
-    <div><h1>Olá${perfil.nome ? ", " + esc(perfil.nome) : ""}</h1><div class="suave">${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })} · ${semana} · ${DIAS[tipo].toLowerCase()}</div></div>
+    <div><h1>Olá${perfil.nome ? ", " + esc(perfil.nome) : ""}</h1><div class="suave">${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" })} · ${semana}</div></div>
     ${faltam != null && faltam >= 0 ? `<div class="card">${esc(perfil.prova)} · faltam <b>${faltam} dias</b></div>` : ""}
   </div>
   <div class="colunas">
     <div class="col" style="flex:2 1 440px">
-      <section class="card"><div class="linha entre"><h2>Para hoje</h2><span class="suave">${horasTxt(planejado)} previstos · tempo do dia: ${horasTxt(orcamento)}</span></div>
-        ${plantao ? `<div class="aviso">Dia de plantão. O mínimo é ${rev.length ? "1 revisão (15 min)" : "descansar ou fazer 1 bloco curto"}; o resto pode esperar.</div>` : planejado > orcamento ? `<div class="alerta">Há mais coisa do que cabe no dia. Comece pelas revisões.</div>` : ""}
-        ${(plantao ? rev.slice(0, 1) : rev).map(itemRevisao).join("")}
+      <section class="card"><div class="linha entre"><h2>Para hoje</h2><span class="suave">${horasTxt(planejado)} previstos</span></div>
+        ${livre != null && planejado > livre ? `<div class="alerta">Há mais coisa do que cabe na agenda de hoje. Comece pelas revisões.</div>` : ""}
+        ${rev.map(itemRevisao).join("")}
         ${doDia.map((t) => itemTarefa(t)).join("")}
         ${!rev.length && !doDia.length ? `<div class="suave item">Nada marcado. Adicione o que pretende estudar abaixo.</div>` : ""}
         <form id="f-tarefa" class="linha item">
@@ -398,8 +387,7 @@ function telaAjustes() {
   const n = (k, rotulo) => c(k, rotulo, "number", 'min="1" required');
   return `<h1>Ajustes</h1><form id="f-ajustes" class="col">
   <section class="card"><h2>Você e a prova</h2><div class="linha">${c("nome", "Nome")}${c("prova", "Prova")}${c("dataProva", "Data da prova", "date")}</div></section>
-  <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("horas", "Horas por semana, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div>
-    <div class="linha">${n("min_internato", "Minutos: internato")}${n("min_plantao", "Minutos: plantão")}${n("min_livre", "Minutos: dia livre")}${n("min_fds", "Minutos: fim de semana")}</div></section>
+  <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("horas", "Horas por semana, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div></section>
   <section class="card"><h2>Revisões</h2><div class="linha">${n("intBaixo", "Abaixo de 60%: dias")}${n("intMedio", "De 60 a 80%: dias")}${n("intAlto", "Acima de 80%: dias")}</div>
     <label class="linha"><input type="checkbox" name="osler" ${perfil.osler ? "checked" : ""}> Minhas revisões são controladas pelo Osler</label></section>
   <section class="card"><h2>Google Agenda</h2>
