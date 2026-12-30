@@ -501,7 +501,7 @@ function telaLogin() {
   $("#app").innerHTML = `<main style="align-items:center;justify-content:center"><form id="f-login" class="card" style="width:min(360px,100%)">
     <h1>Rumo à R1</h1><label class="c">E-mail<input name="email" type="email" autocomplete="username" required></label>
     <label class="c">Senha<input name="senha" type="password" autocomplete="current-password" required></label>
-    <button class="b p">Entrar</button><div id="erro" role="alert" style="color:#9B1C1C"></div></form></main>`;
+    <button class="b p">Entrar</button><a href="privacidade.html" class="suave">Privacidade</a><div id="erro" role="alert" style="color:#9B1C1C"></div></form></main>`;
 }
 async function iniciar() {
   try {
