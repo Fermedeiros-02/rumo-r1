@@ -10,11 +10,12 @@ const SUGESTOES = {
   "Medicina Preventiva": ["SUS: princípios e legislação", "Estudos epidemiológicos", "Testes diagnósticos", "Indicadores de saúde", "Vigilância epidemiológica", "Atenção primária"]
 };
 const PADRAO = {
-  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", carga: "30, 45, 60, 75, 90, 105, 120", metaQuestoes: 100,
+  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", carga: "60, 90, 120", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
-  janelaIni: "07:00", janelaFim: "22:00", manha: "08:00", tarde: "14:00", noite: "19:00", et_aula: 30, et_resumo: 15, et_questoes: 30, ical: ""
+  janelaIni: "07:00", janelaFim: "22:00", manha: "08:00", tarde: "14:00", noite: "19:00", et_aula: 30, et_resumo: 30, et_questoes: 30, ical: ""
 };
 
+const BLOCO = 30; // menor bloco de estudo, para não partir uma aula ao meio
 const MODOS = { aula: "Aula", resumo: "Resumo", questoes: "Questões" }; // também é a ordem das etapas de um tema
 
 /* ---------- utilidades ---------- */
@@ -35,6 +36,13 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString
 let perfil = { ...PADRAO }, itens = new Map(), tela = "hoje", eventos = null, erroAgenda = "", icalCarregado = null;
 const todos = (tipo) => [...itens.values()].filter((i) => i.tipo === tipo);
 
+/* Quem já tinha salvo os padrões antigos, de blocos de 15 minutos, passa para os novos. */
+function lerPerfil() {
+  const p = { ...PADRAO, ...(itens.get("perfil") || {}) };
+  if (p.carga === "30, 45, 60, 75, 90, 105, 120") p.carga = PADRAO.carga;
+  for (const m in MODOS) p["et_" + m] = Math.max(BLOCO, Number(p["et_" + m]) || 0);
+  return p;
+}
 async function carregar() {
   itens = new Map();
   if (DEMO) {
@@ -49,7 +57,7 @@ async function carregar() {
       if (linhas.length < 1000) break;
     }
   }
-  perfil = { ...PADRAO, ...(itens.get("perfil") || {}) };
+  perfil = lerPerfil();
 }
 function persistirDemo() { try { localStorage.setItem("rumo-r1", JSON.stringify([...itens.values()])); } catch (e) {} }
 async function salvar(item) {
@@ -204,36 +212,40 @@ function sugerir(primeiro, quantos) {
   // A área mais fraca nos simulados conta metade do tempo estudado, então aparece mais vezes.
   const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]);
   const revisados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema)));
-  const cota = (m) => Number(perfil["et_" + m]);
+  const cota = (m) => Number(perfil["et_" + m]), inteiro = (min) => Math.floor(min / BLOCO) * BLOCO;
   const proximo = (max) => {
     for (const [nome, e] of etapas) {
       if (!e.aula || pulados.has(nome)) continue;
-      const modo = Object.keys(MODOS).find((m) => cota(m) - e[m] >= 15);
-      if (modo) return { nome, area: e.area, modo, minutos: Math.min(max, cota(modo) - e[modo]), motivo: "continuação do tema" };
+      const modo = Object.keys(MODOS).find((m) => cota(m) - e[m] >= BLOCO);
+      if (modo) return { nome, area: e.area, modo, minutos: Math.min(max, inteiro(cota(modo) - e[modo])), motivo: "continuação do tema" };
     }
     const novo = (n) => !etapas.has(n) && !pulados.has(n);
     for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
       const nome = todos("tema").find((t) => t.area === area && !t.ultimo && novo(t.nome))?.nome || SUGESTOES[area].find((n) => !temaPorNome(n) && novo(n));
-      if (nome) return { nome, area, modo: "aula", minutos: Math.min(max, cota("aula")), motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
+      if (nome) return { nome, area, modo: "aula", minutos: Math.min(max, inteiro(cota("aula"))), motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
     }
     const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && !revisados.has(t.nome) && !pulados.has(t.nome)).sort((a, b) => a.pct - b.pct)[0];
     if (fraco) revisados.add(fraco.nome);
-    return fraco && { nome: fraco.nome, area: fraco.area, modo: "questoes", minutos: Math.min(max, 30), motivo: `reforço: ${fraco.pct}% nas questões` };
+    return fraco && { nome: fraco.nome, area: fraco.area, modo: "questoes", minutos: BLOCO, motivo: `reforço: ${fraco.pct}% nas questões` };
   };
   for (let i = 0; i < quantos; i++) {
     const d = soma(primeiro, i), blocos = [], total = metaDia(d);
     const doDia = todos("tarefa").filter((t) => t.data === d && !t.feito);
     let falta = total - doDia.reduce((s, t) => s + t.minutos, 0) - estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
-    let paraRevisao = Math.min(falta, Math.ceil(total / 2 / 15) * 15);
+    let paraRevisao = Math.min(falta, Math.ceil(total / 2 / BLOCO) * BLOCO);
     const preencher = (livres, limite) => {
       let resta = Math.min(limite, falta);
       for (const v of livres) {
         while (resta >= 15) {
-          const cabe = Math.floor(Math.min(resta, (v[1] - v[0]) / 6e4) / 15) * 15;
-          if (cabe < 15) break;
-          const r = paraRevisao >= 15 && revisoesVencidas(d).find((t) => !revisados.has(t.nome) && !pulados.has(t.nome));
+          const espaco = Math.min(resta, (v[1] - v[0]) / 6e4), cabe = inteiro(espaco);
+          // Revisão leva 15 min; duas formam um bloco. Se só há uma, ela ocupa o bloco inteiro.
+          const fila = paraRevisao >= 15 ? revisoesVencidas(d).filter((t) => !revisados.has(t.nome) && !pulados.has(t.nome)) : [];
+          const par = paraRevisao % BLOCO === 15;
           let b;
-          if (r) { b = { nome: r.nome, area: r.area, modo: "questoes", minutos: 15, motivo: "revisão vencida" }; revisados.add(r.nome); paraRevisao -= 15; }
+          if (fila.length && (par ? espaco >= 15 : cabe)) {
+            const r = fila[0], minutos = par || fila.length > 1 ? 15 : BLOCO;
+            b = { nome: r.nome, area: r.area, modo: "questoes", minutos, motivo: "revisão vencida" }; revisados.add(r.nome); paraRevisao -= minutos;
+          } else if (!cabe) break;
           else {
             b = proximo(cabe);
             if (!b) return;
@@ -253,7 +265,7 @@ function sugerir(primeiro, quantos) {
     if (!eventos) preencher([[noDia(d, "00:00"), noDia(d, "23:45")]], falta);
     else if (diaLivre(d)) {
       // Dia útil livre: metade de manhã, metade à tarde. O que não couber num período vai para o outro.
-      const metade = Math.ceil(total / 2 / 15) * 15;
+      const metade = Math.ceil(total / 2 / BLOCO) * BLOCO;
       preencher(vagas(d, "manha"), metade - noPeriodo("manha"));
       preencher(vagas(d, "tarde"), falta);
     } else for (const p of diaUtil(d) ? PERIODOS : ["manha", "tarde"]) preencher(vagas(d, p), falta);
@@ -416,7 +428,7 @@ function telaAjustes() {
   <section class="card"><h2>Você e a prova</h2><div class="linha">${c("nome", "Nome")}${c("prova", "Prova")}${c("dataProva", "Data da prova", "date")}</div></section>
   <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("carga", "Minutos por dia, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div>
     <div class="linha">${n("et_aula", "Aula: minutos por tema")}${n("et_resumo", "Resumo: minutos por tema")}${n("et_questoes", "Questões: minutos por tema")}</div>
-    <div class="suave">Use múltiplos de 15 nos minutos.</div></section>
+    <div class="suave">Use múltiplos de 30 nos minutos, porque os blocos têm pelo menos meia hora.</div></section>
   <section class="card"><h2>Revisões</h2><div class="linha">${n("intBaixo", "Abaixo de 60%: dias")}${n("intMedio", "De 60 a 80%: dias")}${n("intAlto", "Acima de 80%: dias")}</div>
     <label class="linha"><input type="checkbox" name="osler" ${perfil.osler ? "checked" : ""}> Minhas revisões são controladas pelo Osler</label></section>
   <section class="card"><h2>Google Agenda</h2>
@@ -519,7 +531,7 @@ document.addEventListener("submit", async (ev) => {
       if (t) await salvar({ ...t, feito: true });
     } else if (f.id === "f-ajustes") {
       await salvar({ ...perfil, ...v, osler: f.osler.checked, ical: v.ical.trim(), id: "perfil", tipo: "perfil" });
-      perfil = { ...PADRAO, ...itens.get("perfil") };
+      perfil = lerPerfil();
       icalCarregado = null; eventos = null; erroAgenda = "";
       tela = "hoje";
       carregarAgenda();
