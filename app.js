@@ -132,6 +132,17 @@ async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id =
   }
 }
 
+/* Apaga o registro e desfaz o que ele deixou no tema, se era o único. */
+async function apagarRegistro(id) {
+  const r = itens.get(id);
+  await apagar(id);
+  const tema = itens.get(r?.tema);
+  if (!tema) return;
+  const datas = todos("registro").filter((x) => x.tema === tema.id).map((x) => x.data).sort();
+  if (!datas.length) { const { ultimo, ...resto } = tema; await salvar({ ...resto, pct: null, revisao: "" }); }
+  else if (tema.ultimo > datas[datas.length - 1]) await salvar({ ...tema, ultimo: datas[datas.length - 1] });
+}
+
 /* ---------- agenda ---------- */
 function eventosDoDia(textos, dia) {
   const ini = data(dia); ini.setHours(0, 0, 0, 0);
@@ -532,7 +543,7 @@ document.addEventListener("click", async (ev) => {
   else if (acao === "apagar") await apagar(id);
   else if (acao === "apagar-registro") {
     if (el.dataset.certeza !== "sim") { el.dataset.certeza = "sim"; el.textContent = "Excluir?"; return; }
-    await apagar(id);
+    await apagarRegistro(id);
   }
   else if (acao === "sair") { await sb.auth.signOut(); location.reload(); return; }
   else if (acao === "copiar") { try { await navigator.clipboard.writeText(v); el.textContent = "Copiado"; } catch (e) {} return; }
@@ -556,7 +567,7 @@ document.addEventListener("change", async (ev) => {
     await salvar({ ...item, feito: el.checked });
     // Concluir pela caixinha também conta o tempo; desmarcar desfaz o registro.
     if (el.checked) await registrar({ temaNome: nomeTema(item.tema), questoes: 0, acertos: 0, minutos: item.minutos, dia: hoje(), id: "r:" + item.id });
-    else if (itens.has("r:" + item.id)) await apagar("r:" + item.id);
+    else if (itens.has("r:" + item.id)) await apagarRegistro("r:" + item.id);
     desenhar();
   } else if (acao === "data-revisao") await salvar({ ...item, revisao: el.value });
   else if (acao === "hd") {

@@ -1,4 +1,4 @@
-const CACHE="rumo-r1-v14";
+const CACHE="rumo-r1-v15";
 self.addEventListener("install",()=>self.skipWaiting());
 self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
 self.addEventListener("fetch",e=>{
