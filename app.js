@@ -3,7 +3,7 @@ const DEMO = !CONFIG.SB_URL;
 const sb = DEMO ? null : supabase.createClient(CONFIG.SB_URL, CONFIG.SB_KEY);
 const AREAS = ["Clínica Médica", "Cirurgia", "Pediatria", "Ginecologia e Obstetrícia", "Medicina Preventiva"];
 const PADRAO = {
-  nome: "", prova: "Enamed", dataProva: "", inicio: "2027-01-11", carga: "60, 90, 120", metaQuestoes: 100,
+  nome: "", prova: "Enamed", dataProva: "", geralProva: "", geralAte: "", inicio: "2027-01-11", carga: "60, 90, 120", metaQuestoes: 100,
   intBaixo: 7, intMedio: 21, intAlto: 45, osler: false,
   janelaIni: "07:00", janelaFim: "22:00", manha: "08:00", tarde: "14:00", noite: "19:00", et_aula: 30, et_resumo: 30, et_questoes: 30, ical: ""
 };
@@ -93,7 +93,26 @@ function faseAtual(ref) {
     const fim = soma(ini, 14), min = estudos().filter((r) => r.data >= ini && r.data < fim).reduce((s, r) => s + r.minutos, 0);
     if (fase < fases.length - 1 && min >= 0.8 * fases[fase] * 14) fase++;
   }
-  return { minutos: fases[fase] || 0, proxima: fases[fase + 1], muda: soma(ini, 14) };
+  return { minutos: fases[fase] || 0, proxima: fases[fase + 1], muda: soma(ini, 14), indice: fase };
+}
+/* Visão geral: até geralAte, passar por todos os temas; depois, reta final até a prova; depois dela, ciclo completo. */
+const etapaDoAno = (d) => !perfil.geralProva || d > perfil.geralProva ? "normal" : d <= perfil.geralAte ? "geral" : "final";
+/* Prioridade alta: resumo e questões. As demais: um bloco só. Uma aula já feita vale como resumo. */
+function passosFaltando(t, e) {
+  if (!e) return t.item?.ultimo ? [] : t.prio === 1 ? ["resumo", "questoes"] : ["resumo"];
+  if (t.prio !== 1) return e.aula + e.resumo + e.questoes >= BLOCO ? [] : ["resumo"];
+  return [e.aula + e.resumo >= BLOCO ? "" : "resumo", e.questoes >= BLOCO ? "" : "questoes"].filter(Boolean);
+}
+const temasNoPlano = () => AREAS.flatMap(temasDaArea).filter((t) => !t.fora);
+/* Minutos que cabem até o prazo se a pessoa estudar todos os dias e a carga subir como previsto. */
+function capacidade(de, ate) {
+  const fases = fasesCarga(), f = faseAtual(de);
+  let i = f.indice, muda = f.muda, soma_ = 0;
+  for (let d = de; d <= ate; d = soma(d, 1)) {
+    if (d >= muda) { i = Math.min(i + 1, fases.length - 1); muda = soma(muda, 14); }
+    soma_ += fases[i] || 0;
+  }
+  return soma_ - todos("tarefa").filter((t) => !t.feito && t.data >= de && t.data <= ate).reduce((s, t) => s + t.minutos, 0);
 }
 const metaDia = (ref) => faseAtual(ref).minutos;
 const revisoesVencidas = (ref) => perfil.osler ? [] : todos("tema").filter((t) => t.revisao && t.revisao <= ref).sort((a, b) => a.revisao.localeCompare(b.revisao));
@@ -105,8 +124,11 @@ async function registrar({ temaNome, area, questoes, acertos, minutos, dia, id =
   if (questoes > 0) {
     const pct = Math.round((100 * acertos) / questoes);
     await salvar({ ...tema, pct, ultimo: dia, revisao: soma(dia, intervalo(pct)) });
-  } else if (!tema.revisao) {
-    await salvar({ ...tema, ultimo: dia, revisao: soma(dia, Number(perfil.intBaixo)) });
+  } else if (!tema.revisao || tema.revisao <= dia) {
+    // Na visão geral, só os temas de prioridade alta voltam para revisão; os demais ficam para a reta final.
+    const geral = etapaDoAno(dia) !== "normal", alta = temasDaArea(tema.area).find((t) => t.nome === tema.nome)?.prio === 1;
+    const revisao = geral && !alta ? "" : soma(dia, Number(geral || tema.revisao ? perfil.intMedio : perfil.intBaixo));
+    await salvar({ ...tema, ultimo: dia, revisao });
   }
 }
 
@@ -189,16 +211,18 @@ function vagas(dia, p) {
   return livres;
 }
 /* Quanto de cada etapa o tema já tem, feito ou marcado. */
-function etapasDosTemas() {
+function etapasDosTemas(semGeral) {
   const prog = new Map();
   const de = (id) => { if (!prog.has(id)) prog.set(id, { aula: 0, resumo: 0, questoes: 0 }); return prog.get(id); };
-  todos("tarefa").sort((a, b) => a.data.localeCompare(b.data)).forEach((t) => { if (itens.has(t.tema)) de(t.tema)[t.modo] += t.minutos; });
+  todos("tarefa").sort((a, b) => a.data.localeCompare(b.data)).forEach((t) => { if (itens.has(t.tema) && !(semGeral && t.geral)) de(t.tema)[t.modo] += t.minutos; });
   return new Map([...prog].map(([id, e]) => [nomeTema(id), { area: itens.get(id).area, ...e }]));
 }
 /* Revisões vencidas primeiro (até metade do dia). Depois, cada tema passa por aula, resumo e questões;
    tema novo vem da área menos estudada, com prioridade para a mais fraca nos simulados. */
 function sugerir(primeiro, quantos) {
-  const etapas = etapasDosTemas(), dias = [];
+  // O que foi visto só na visão geral volta ao ciclo completo depois da prova.
+  const etapas = etapasDosTemas(etapaDoAno(primeiro) === "normal"), dias = [], lista = temasNoPlano();
+  const soGeral = new Set(todos("tarefa").filter((t) => t.geral).map((t) => nomeTema(t.tema)));
   const porArea = Object.fromEntries(AREAS.map((a) => [a, 0]));
   todos("registro").forEach((r) => { const a = itens.get(r.tema)?.area; if (a in porArea) porArea[a] += r.minutos; });
   todos("tarefa").filter((t) => !t.feito).forEach((t) => { const a = itens.get(t.tema)?.area; if (a in porArea) porArea[a] += t.minutos; });
@@ -206,15 +230,33 @@ function sugerir(primeiro, quantos) {
   const fraca = areaFraca(), peso = (a) => (a === fraca?.area ? porArea[a] / 2 - 45 : porArea[a]) / PESO_AREA[a];
   const revisados = new Set(todos("tarefa").filter((t) => !t.feito).map((t) => nomeTema(t.tema)));
   const cota = (m) => Number(perfil["et_" + m]), inteiro = (min) => Math.floor(min / BLOCO) * BLOCO;
-  const proximo = (max) => {
+  const faltaVer = () => lista.reduce((s, t) => s + passosFaltando(t, etapas.get(t.nome)).length * BLOCO, 0);
+  const proximoGeral = (final) => {
+    const pendentes = lista.filter((t) => !pulados.has(t.nome) && passosFaltando(t, etapas.get(t.nome)).length);
+    const ordem = [...AREAS].sort((a, b) => peso(a) - peso(b));
+    const t = pendentes.find((t) => { const e = etapas.get(t.nome); return e && e.aula + e.resumo + e.questoes > 0; })
+      || pendentes.sort((a, b) => a.prio - b.prio || ordem.indexOf(a.area) - ordem.indexOf(b.area))[0];
+    if (t) {
+      const modo = passosFaltando(t, etapas.get(t.nome))[0];
+      return { nome: t.nome, area: t.area, modo, minutos: BLOCO, motivo: t.prio === 1 ? "visão geral" : "visão geral: leitura rápida e algumas questões" };
+    }
+    // Tudo visto: questões dos temas de prioridade alta, começando pelos piores resultados e pelos mais antigos.
+    const r = lista.filter((t) => t.prio === 1 && !revisados.has(t.nome) && !pulados.has(t.nome))
+      .sort((a, b) => (a.item?.pct ?? 70) - (b.item?.pct ?? 70) || (a.item?.ultimo || "").localeCompare(b.item?.ultimo || ""))[0];
+    if (r) revisados.add(r.nome);
+    return r && { nome: r.nome, area: r.area, modo: "questoes", minutos: BLOCO, motivo: final ? "reta final" : "reforço" };
+  };
+  const proximo = (max, d) => {
+    const ano = etapaDoAno(d);
+    if (ano !== "normal") return proximoGeral(ano === "final");
     for (const [nome, e] of etapas) {
       if (!e.aula || pulados.has(nome) || temaPorNome(nome)?.fora) continue;
       const modo = Object.keys(MODOS).find((m) => cota(m) - e[m] >= BLOCO);
       if (modo) return { nome, area: e.area, modo, minutos: Math.min(max, inteiro(cota(modo) - e[modo])), motivo: "continuação do tema" };
     }
-    const novo = (n) => !etapas.has(n) && !pulados.has(n);
+    const novo = (n) => !etapas.get(n)?.aula && !pulados.has(n);
     for (const area of [...AREAS].sort((a, b) => peso(a) - peso(b))) {
-      const nome = temasDaArea(area).find((t) => !t.fora && !t.item?.ultimo && novo(t.nome))?.nome;
+      const nome = temasDaArea(area).find((t) => !t.fora && (!t.item?.ultimo || soGeral.has(t.nome)) && novo(t.nome))?.nome;
       if (nome) return { nome, area, modo: "aula", minutos: Math.min(max, inteiro(cota("aula"))), motivo: area === fraca?.area ? `tema novo, área mais fraca nos simulados (${num(fraca.pct)}%)` : "tema novo" };
     }
     const fraco = todos("tema").filter((t) => t.pct != null && t.pct <= 80 && !revisados.has(t.nome) && !pulados.has(t.nome)).sort((a, b) => a.pct - b.pct)[0];
@@ -222,10 +264,13 @@ function sugerir(primeiro, quantos) {
     return fraco && { nome: fraco.nome, area: fraco.area, modo: "questoes", minutos: BLOCO, motivo: `reforço: ${fraco.pct}% nas questões` };
   };
   for (let i = 0; i < quantos; i++) {
-    const d = soma(primeiro, i), blocos = [], total = metaDia(d);
+    const d = soma(primeiro, i), blocos = [], ano = etapaDoAno(d), total = d === perfil.geralProva ? 0 : metaDia(d);
     const doDia = todos("tarefa").filter((t) => t.data === d && !t.feito);
     let falta = total - doDia.reduce((s, t) => s + t.minutos, 0) - estudos().filter((r) => r.data === d).reduce((s, r) => s + r.minutos, 0);
     let paraRevisao = Math.min(falta, Math.ceil(total / 2 / BLOCO) * BLOCO);
+    // Com prazo, primeiro o necessário para ver todos os temas; revisão usa a sobra. Na reta final, a revisão vem antes de tudo.
+    if (ano === "geral") paraRevisao = Math.max(0, Math.min(paraRevisao, falta - Math.ceil(faltaVer() / (diff(d, perfil.geralAte) + 1) / BLOCO) * BLOCO));
+    else if (ano === "final") paraRevisao = falta;
     const preencher = (livres, limite) => {
       let resta = Math.min(limite, falta);
       for (const v of livres) {
@@ -240,7 +285,7 @@ function sugerir(primeiro, quantos) {
             b = { nome: r.nome, area: r.area, modo: "questoes", minutos, motivo: "revisão vencida" }; revisados.add(r.nome); paraRevisao -= minutos;
           } else if (!cabe) break;
           else {
-            b = proximo(cabe);
+            b = proximo(cabe, d);
             if (!b) return;
             const e = etapas.get(b.nome) || { area: b.area, aula: 0, resumo: 0, questoes: 0 };
             e[b.modo] += b.minutos; etapas.set(b.nome, e); porArea[b.area] += b.minutos;
@@ -248,7 +293,7 @@ function sugerir(primeiro, quantos) {
           const ant = blocos[blocos.length - 1], hora = eventos ? relogio(v[0]) : "";
           // Mesmo tema e etapa em seguida vira um bloco só.
           if (ant && ant.nome === b.nome && ant.modo === b.modo && ant.fim === v[0]) ant.minutos += b.minutos;
-          else blocos.push({ ...b, data: d, hora });
+          else blocos.push({ ...b, data: d, hora, geral: ano !== "normal" });
           v[0] += b.minutos * 6e4; blocos[blocos.length - 1].fim = v[0];
           resta -= b.minutos; falta -= b.minutos;
         }
@@ -287,17 +332,37 @@ const linkAgenda = (t) => {
 };
 async function aceitar(b) {
   const tema = await obterTema(b.nome, b.area);
-  await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: b.modo, minutos: b.minutos, data: b.data, hora: b.hora, auto: true, feito: false });
+  await salvar({ id: uid(), tipo: "tarefa", tema: tema.id, modo: b.modo, minutos: b.minutos, data: b.data, hora: b.hora, auto: true, feito: false, ...(b.geral ? { geral: true } : {}) });
 }
 
 /* Sugestões aceitas e ainda não feitas dos 7 dias. As tarefas que a pessoa criou ficam. */
 const refaziveis = () => todos("tarefa").filter((t) => !t.feito && t.data >= primeiroDia() && t.data < soma(primeiroDia(), 7) && (t.auto ?? !!t.hora));
+/* Próxima prova com data marcada, entre 3 semanas e 200 dias. */
+function provaProxima() {
+  return [perfil.dataProva, ...provas().map((p) => p.dia)].filter((d) => d && diff(hoje(), d) >= 21 && diff(hoje(), d) <= 200).sort()[0];
+}
+function blocoGeral() {
+  const ini = primeiroDia(), ano = etapaDoAno(ini);
+  if (ano === "normal") {
+    const p = provaProxima();
+    return p ? `<section class="card"><h2>Prova em ${br(p)}</h2><div>Posso reorganizar o Plano para você ver todos os temas até ${br(soma(p, -14))} e deixar as 2 últimas semanas para revisão. Depois da prova, volta o ciclo completo.</div>
+      <div><button class="b p" data-acao="geral" data-id="${p}">Ativar visão geral</button></div></section>` : "";
+  }
+  const etapas = etapasDosTemas(), lista = temasNoPlano(), faltam = lista.map((t) => passosFaltando(t, etapas.get(t.nome)).length);
+  const min = faltam.reduce((a, b) => a + b, 0) * BLOCO, prontos = faltam.filter((n) => !n).length;
+  if (ano === "final") return `<section class="card"><h2>Reta final até ${br(perfil.geralProva)}</h2><div class="suave">Revisões e questões dos temas de prioridade alta. ${prontos} de ${lista.length} temas vistos ou marcados.</div></section>`;
+  const cabe = capacidade(ini, perfil.geralAte);
+  return `<section class="card"><h2>Visão geral até ${br(perfil.geralAte)}</h2>${barra("Temas vistos ou marcados", prontos, lista.length, `${prontos} / ${lista.length}`)}
+    ${min > cabe ? `<div class="alerta">Faltam ${horasTxt(min)} de temas e só cabem ${horasTxt(Math.max(0, cabe))} até lá. Aumente os minutos por dia em Ajustes ou tire temas de prioridade baixa.</div>`
+      : `<div class="suave">Faltam ${horasTxt(min)} de temas; cabem ${horasTxt(cabe)} até lá, se você estudar todos os dias e a carga subir como previsto.</div>`}</section>`;
+}
 function telaPlano() {
   const dias = sugerir(primeiroDia(), 7), carga = faseAtual(primeiroDia());
   const aviso = avisoAgenda();
   return `<div class="linha entre"><div><h1>Plano</h1><div class="suave">7 dias a partir de ${br(primeiroDia())}, conforme sua agenda. ${carga.minutos} min por dia${carga.proxima ? `; ${carga.proxima} a partir de ${br(carga.muda)}, se você cumprir 80%` : ""}.</div></div>
     <div class="linha">${refaziveis().length ? `<button class="b" data-acao="refazer">Refazer plano</button>` : ""}${dias.some((d) => d.blocos.length) ? `<button class="b p" data-acao="aceitar-tudo">Aceitar tudo</button>` : ""}</div></div>
     ${aviso ? `<div class="aviso">${esc(aviso)}</div>` : ""}
+    ${blocoGeral()}
     ${dias.map(({ data: d, blocos }) => {
       const marcadas = todos("tarefa").filter((t) => t.data === d).sort((a, b) => (a.hora || "").localeCompare(b.hora || ""));
       return `<section class="card"><div class="linha entre"><h2>${data(d).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" })}</h2></div>
@@ -419,6 +484,8 @@ function telaAjustes() {
   const n = (k, rotulo) => c(k, rotulo, "number", 'min="1" required');
   return `<h1>Ajustes</h1><form id="f-ajustes" class="col">
   <section class="card"><h2>Você e a prova</h2><div class="linha">${c("nome", "Nome")}${c("prova", "Prova")}${c("dataProva", "Data da prova", "date")}</div></section>
+  <section class="card"><h2>Visão geral antes de uma prova</h2><div class="linha">${c("geralProva", "Data da prova", "date")}${c("geralAte", "Ver todos os temas até", "date")}</div>
+    <div class="suave">Deixe a data da prova em branco para seguir o ciclo completo de aula, resumo e questões.</div></section>
   <section class="card"><h2>Metas</h2><div class="linha">${c("inicio", "Início dos estudos", "date", "required")}${c("carga", "Minutos por dia, a cada 2 semanas", "text", "required")}${n("metaQuestoes", "Questões por semana")}</div>
     <div class="linha">${n("et_aula", "Aula: minutos por tema")}${n("et_resumo", "Resumo: minutos por tema")}${n("et_questoes", "Questões: minutos por tema")}</div>
     <div class="suave">Use múltiplos de 30 nos minutos, porque os blocos têm pelo menos meia hora.</div></section>
@@ -457,6 +524,7 @@ document.addEventListener("click", async (ev) => {
     el.disabled = true;
     for (const t of l) await apagar(t.id);
   }
+  else if (acao === "geral") await salvar({ ...perfil, geralProva: el.dataset.id, geralAte: soma(el.dataset.id, -14), id: "perfil", tipo: "perfil" }), perfil = lerPerfil();
   else if (acao === "trocar") pulados.add(propostas[el.dataset.i].nome);
   else if (acao === "aceitar") { el.disabled = true; await aceitar(propostas[el.dataset.i]); }
   else if (acao === "aceitar-tudo") { el.disabled = true; for (const b of [...propostas]) await aceitar(b); }
@@ -528,6 +596,8 @@ document.addEventListener("submit", async (ev) => {
       const t = todos("tarefa").find((t) => t.tema === tema.id && t.data === v.dia && !t.feito);
       if (t) await salvar({ ...t, feito: true });
     } else if (f.id === "f-ajustes") {
+      if (!v.geralProva) v.geralAte = "";
+      else if (!v.geralAte || v.geralAte >= v.geralProva) v.geralAte = soma(v.geralProva, -14);
       await salvar({ ...perfil, ...v, osler: f.osler.checked, ical: v.ical.trim(), id: "perfil", tipo: "perfil" });
       perfil = lerPerfil();
       icalCarregado = null; eventos = null; erroAgenda = "";

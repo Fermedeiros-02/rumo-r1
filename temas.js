@@ -234,7 +234,7 @@ function telaTemas() {
   const etapas = etapasFeitas(), cota = (m) => Number(perfil["et_" + m]);
   const situacao = (t) => {
     const e = etapas.get(t.item?.id), n = e ? Object.keys(MODOS).filter((m) => e[m] >= cota(m)).length : 0;
-    return n === 3 ? "completo" : e ? `${n} de 3 etapas` : t.item?.ultimo ? "estudado" : "";
+    return n === 3 ? "completo" : e?.geral ? "visão geral" : e ? `${n} de 3 etapas` : t.item?.ultimo ? "estudado" : "";
   };
   const linhas = Object.fromEntries(AREAS.map((a) => [a, temasDaArea(a).map((t) => ({ ...t, sit: situacao(t) }))]));
   const total = AREAS.flatMap((a) => linhas[a]).filter((t) => !t.fora);
@@ -250,7 +250,7 @@ function telaTemas() {
 /* Só o que já foi feito, para mostrar a situação. */
 function etapasFeitas() {
   const prog = new Map();
-  todos("tarefa").filter((t) => t.feito).forEach((t) => { const e = prog.get(t.tema) || { aula: 0, resumo: 0, questoes: 0 }; e[t.modo] += t.minutos; prog.set(t.tema, e); });
+  todos("tarefa").filter((t) => t.feito).forEach((t) => { const e = prog.get(t.tema) || { aula: 0, resumo: 0, questoes: 0 }; e[t.modo] += t.minutos; if (t.geral) e.geral = true; prog.set(t.tema, e); });
   return prog;
 }
 async function mudarTema(el) {
